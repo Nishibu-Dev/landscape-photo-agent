@@ -66,9 +66,10 @@ def _resolve_date(date_input: str) -> str:
     jst = timezone(timedelta(hours=9))
     today = datetime.now(jst).date()
 
-    if not date_input or date_input in ("今日", "本日"):
+    date_input = (date_input or "").strip()
+    if date_input in ("", "今日", "本日", "今朝"):
         return today.strftime("%Y-%m-%d")
-    if date_input == "昨日":
+    if date_input in ("昨日", "昨日の朝"):
         return (today - timedelta(days=1)).strftime("%Y-%m-%d")
     if date_input in ("一昨日", "おととい"):
         return (today - timedelta(days=2)).strftime("%Y-%m-%d")
@@ -87,7 +88,15 @@ def _resolve_date(date_input: str) -> str:
     if offset_date is not None:
         return offset_date.strftime("%Y-%m-%d")
 
-    norm = date_input.replace("/", "-")
+    # 「12月19日」「2026年12月19日」「2026/12/19」を 12-19 / 2026-12-19 の形にそろえる
+    norm = re.sub(r"[年月/]", "-", date_input).removesuffix("日")
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", norm)
+    if m:
+        try:
+            return datetime(*map(int, m.groups())).strftime("%Y-%m-%d")
+        except ValueError:
+            raise DateResolutionError(f"日付「{date_input}」は存在しません。ユーザーに日付を確認してください。")
+
     try:
         parts = norm.split("-")
         month, day = int(parts[0]), int(parts[1])
@@ -144,7 +153,15 @@ async def save_actual(
         date: 撮影日の生表現または空文字。換算はシステム側で行う
     """
     jst = timezone(timedelta(hours=9))
-    resolved_date = _resolve_date(date)
+    try:
+        resolved_date = _resolve_date(date)
+    except DateResolutionError:
+        return {
+            "status": "error",
+            "message": f"日付「{date}」を読み取れませんでした。「12/19」のように教えてください。",
+        }
+    if not spot_name.strip():
+        return {"status": "error", "message": "どの地点の実績か教えてください。"}
 
     rime_ice      = _norm_state(rime_ice)
     deposition    = _norm_state(deposition)
@@ -211,7 +228,14 @@ async def save_actual(
     }
 
     if ACTUALS_FILE_ID:
-        await append_to_json_list(ACTUALS_FILE_ID, record)
+        try:
+            await append_to_json_list(ACTUALS_FILE_ID, record)
+        except Exception:
+            logger.exception(f"save_actual: 保存失敗 spot={resolved_name} date={resolved_date}")
+            return {
+                "status": "error",
+                "message": "実績を保存できませんでした。時間をおいてもう一度お試しください。",
+            }
 
     return {"status": "ok", "saved": record}
 
@@ -235,6 +259,9 @@ RECORD_INSTRUCTION = """
   - light: 光・朝焼け
 - note: 備考がない場合は空文字 "" を渡すこと
 
+【担当外の発話】
+予測の依頼、過去の実績の分析、予測ロジック(判定基準)の質問、挨拶や雑談は、自分で答えず PhotoConcierge に委譲すること。
+
 【入力例とパース例】
 「田ノ原 霧氷あり 霧なし 光あり」
 spot_nameは田ノ原湿原、rime_iceはあり、fogはなし、lightはあり、
@@ -256,7 +283,9 @@ spot_nameは大阿原湿原、fogはあり、lightはあり、noteは空文字�
 （"先週金曜日"のような曜日表現もそのままの文字列で渡すこと。今日の日付にしてはならない）
 
 【保存後の返答】
-save_actual ツールの戻り値（saved の中身）をもとに、実際の値に置き換えて
+status が "error" の場合は、記録できていない。message の内容をそのまま伝え、
+「記録しました」とは絶対に返さないこと。
+status が "ok" の場合は、save_actual ツールの戻り値（saved の中身）をもとに、実際の値に置き換えて
 以下の形式で返答すること。saved に含まれる observation_date を必ずそのまま使うこと。
 「不明」の項目は表示しなくてよい。
 

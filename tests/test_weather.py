@@ -1,7 +1,13 @@
 # tests/test_weather.py
 # tools/weather.py の純粋関数テスト
 
+import asyncio
+from datetime import datetime
+
 from tools.weather import (
+    _normalize_offset,
+    _REQUIRED_HOURLY_KEYS,
+    _is_complete,
     _build_target_times,
     _sum_prev_day_precip,
     _get_elev_registered,
@@ -259,7 +265,7 @@ class TestNoWindCorrectionInAnswers:
             "wind_raw": 5.0, "wind_adjusted": 1.0, "cloud_low": 30, "cloud_mid": 0, "cloud_high": 0}
 
     def test_summary_has_no_factor_or_raw_wind(self):
-        text = _build_summary("田ノ原湿原", 0.1, [self.HOUR], 0.0)
+        text = _build_summary("田ノ原湿原", [self.HOUR], 0.0)
         assert "W:1.0m/s" in text
         for word in ("補正", "係数", "生値", "5.0m/s"):
             assert word not in text
@@ -468,3 +474,84 @@ class TestCloudRimeStrongWind:
         """強風が夜中だけで明け方は弱いなら添えない"""
         r = check_cloud_rime(self._n([-8.0] * 7, [-8.5] * 7, [6.0, 6.0, 6.0, 6.0, 1.0, 1.0, 1.0]))
         assert r["rime_form"] is None
+# 欠測の扱い
+# =============================================
+
+class TestIsComplete:
+    def test_missing_value(self):
+        hourly = {k: [1.0, 1.0] for k in _REQUIRED_HOURLY_KEYS}
+        hourly["wind_speed_10m"] = [1.0, None]
+        assert _is_complete(hourly, 0) is True
+        assert _is_complete(hourly, 1) is False
+
+
+# =============================================
+# 対象の朝の決定
+# =============================================
+
+def _forecast_env(monkeypatch, now):
+    import tools.weather as weather
+
+    called = []
+
+    async def fetch(**kwargs):
+        called.append(kwargs)
+        return {"spot_name": kwargs["spot_name"]}
+
+    async def save(_):
+        called.append("saved")
+
+    monkeypatch.setattr(weather, "_jst_now", lambda: now)
+    async def batch(spots):
+        return [{} for _ in spots]
+
+    monkeypatch.setattr(weather, "_fetch_open_meteo_batch", batch)
+    monkeypatch.setattr(weather, "_fetch_forecast_full", fetch)
+    monkeypatch.setattr(weather, "_save_prediction_snapshots_bulk", save)
+    return weather, called
+
+
+class TestTargetMorning:
+    def test_same_morning_only_before_seven(self):
+        assert _normalize_offset(0, datetime(2026, 1, 15, 1)) == 0
+        assert _normalize_offset(0, datetime(2026, 1, 15, 6, 59)) == 0
+        assert _normalize_offset(0, datetime(2026, 1, 15, 7)) == 1
+        assert _normalize_offset(1, datetime(2026, 1, 15, 1)) == 1
+        assert _normalize_offset(2, datetime(2026, 1, 15, 1)) == 2
+
+    def test_recommend_uses_month_of_target_morning(self, monkeypatch):
+        for now, offset, count in (
+            (datetime(2026, 3, 31, 20), 1, 9),    # 4/1 の朝 → 霧シーズン
+            (datetime(2026, 10, 31, 20), 1, 10),  # 11/1 の朝 → 霧氷シーズン
+            (datetime(2026, 10, 30, 20), 2, 10),
+            (datetime(2026, 11, 1, 1), 0, 10),
+        ):
+            weather, _ = _forecast_env(monkeypatch, now)
+            assert len(asyncio.run(weather.fetch_all_forecasts("おすすめ", offset))) == count
+
+    def test_same_morning_is_saved_but_day_after_tomorrow_is_not(self, monkeypatch):
+        for offset, saved in ((0, True), (1, True), (2, False)):
+            weather, called = _forecast_env(monkeypatch, datetime(2026, 1, 15, 1))
+            asyncio.run(weather.fetch_all_forecasts("おすすめ", offset))
+            assert ("saved" in called) is saved
+
+
+# =============================================
+# judge_rime（予測と実績分析の共通の入り口）
+# =============================================
+
+class TestJudgeRime:
+    HOURS = [{"time": f"2026-01-16T{h:02d}:00", "temp": -8.0, "dew_point": -10.0, "humidity": 85,
+              "cloud_low": 50, "wind_adjusted": 1.0} for h in range(7)]
+
+    def test_dispatches_by_type(self):
+        from tools.weather import judge_rime
+        for rime_type in (RIME_TYPE_SPRING, RIME_TYPE_WETLAND, RIME_TYPE_DEFAULT):
+            assert judge_rime(rime_type, self.HOURS)["rime_type"] == rime_type
+
+    def test_limits_and_extra_are_used_only_when_given(self):
+        from tools.weather import judge_rime
+        assert judge_rime(RIME_TYPE_DEFAULT, self.HOURS)["grade"] == "C"
+        assert judge_rime(RIME_TYPE_DEFAULT, self.HOURS, {"t_td": 2})["grade"] == "A"
+        assert judge_rime(RIME_TYPE_DEFAULT, self.HOURS, {"t_td": 2}, lambda h: False)["grade"] == "D"
+        assert judge_rime(RIME_TYPE_DEFAULT, self.HOURS)["grade"] == "C"

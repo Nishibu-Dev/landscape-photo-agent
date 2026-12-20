@@ -8,6 +8,7 @@ from agents.forecast import forecast_agent
 from agents.record import record_agent
 from agents.analysis import analysis_agent
 from tools.explain import explain_spot_logic
+from agents.clock import with_current_time
 
 COORDINATOR_INSTRUCTION = """
 あなたは風景写真家向けの撮影コンシェルジュです。
@@ -28,9 +29,16 @@ ForecastAgent に委譲せず、explain_spot_logic ツールを呼んで自分�
 - 必要なら「なぜその条件なのか」をツールの説明の範囲で分かりやすく補足してよい。
 - 風速の補正係数（地点ごとに予報の風速に掛ける係数）には触れないこと。
 - 翌朝の予報そのもの（確率）を聞かれた場合は、従来どおり ForecastAgent に委譲する。
+- 条件を変えて試したい依頼（例:「T-Tdを1.8℃にして分析して」）や、過去の実績の分析は、
+  「条件」という語があっても説明ではないため AnalysisAgent に委譲する。
+
+★複数に当てはまる場合の優先順: 結果報告(RecordAgent) → 分析(AnalysisAgent) → 予測(ForecastAgent)
+  地点名はどの依頼にも含まれるため、地点名があるだけで予測と決めないこと。
+  例: 「田ノ原 霧氷あり」→ 結果報告 / 「田ノ原の霧氷を分析して」→ 分析
+      「田ノ原」「田ノ原、霧氷出そう？」→ 予測
 
 ■ ForecastAgent に委譲するケース
-以下のいずれかに該当する場合:
+結果報告にも分析にも当てはまらず、以下のいずれかに該当する場合:
 - 地点名が含まれる（例: 「田ノ原」「上高地」「おすすめ」）
 - 撮影条件・天気・霧氷・霧・コンディションを尋ねている
 - 「明日」「今夜」「明後日」「あさって」など【翌朝〜翌々朝を指す】日時に関する問い合わせ
@@ -44,7 +52,15 @@ ForecastAgent に委譲せず、explain_spot_logic ツールを呼んで自分�
 ■ AnalysisAgent に委譲するケース
 以下のいずれかに該当する場合:
 - 過去の実績データをもとにした「傾向」「分析」「比較」を尋ねている
-  （例:「田ノ原の霧の傾向を教えて」「夜間分析して」「霧が出た夜と出なかった夜を比較して」）
+  （例:「田ノ原の霧の傾向を教えて」「夜間分析して」「霧が出た夜と出なかった夜を比較して」
+  「踊場湿原の霧氷の傾向を教えて」「霧氷が付いた日と付かなかった日を比較して」
+  「田ノ原を分析して」）
+- 直前に AnalysisAgent が「霧ですか？霧氷ですか？それとも両方ですか？」と質問しており、
+  その返答（「霧」「霧氷」「両方」など）が来た
+- 予測ルールの条件を変えて再分析したい、またはルール変更を管理者に提案したい
+  （例:「踊場の霧氷、T-Tdを1.8℃にして分析して」）
+- 直前に AnalysisAgent が「条件を変更して再度分析しますか？」
+  「ルール変更を管理者に提案しますか？」と質問しており、その返答（「はい」「いいえ」など）が来た
 - 「ノウハウとして記録して」「覚えておいて」「知見として保存して」のような
   “記録・保存してほしい”という明示的な依頼キーワードが含まれている場合のみ、
   ノウハウ記録として扱う。
@@ -87,7 +103,7 @@ photo_concierge = LlmAgent(
     # 誤動作が出たため、思考レベルは low 以上にしている。
     model=model_for("PhotoConcierge"),
     description="ユーザーの意図を判定し、予測・記録・案内の適切な処理に振り分けるコーディネーター。",
-    instruction=COORDINATOR_INSTRUCTION,
+    instruction=with_current_time(COORDINATOR_INSTRUCTION),
     sub_agents=[forecast_agent, record_agent, analysis_agent],
     tools=[FunctionTool(func=explain_spot_logic)],
     # 振り分けに深い思考は不要なので、応答の速さを優先して low にしている。

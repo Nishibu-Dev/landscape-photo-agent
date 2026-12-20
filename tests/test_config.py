@@ -9,7 +9,7 @@ from config.spots import (
     get_spot_by_name,
     get_spot_attributes,
 )
-from config.adjustments import get_wind_factor, WIND_ADJUSTMENTS
+from config.adjustments import WIND_ADJUSTMENTS, adjust_wind, get_wind_factor
 
 
 # =============================================
@@ -105,10 +105,18 @@ class TestGetSpotAttributes:
 
 class TestWindFactor:
     def test_registered_spot(self):
-        assert get_wind_factor("田ノ原湿原") == 0.1
+        assert get_wind_factor("田ノ原湿原") == 0.4
 
     def test_default_fallback(self):
-        assert get_wind_factor("未知の地点") == 0.6
+        assert get_wind_factor("未知の地点") == 1.0
+
+    def test_adjust_wind(self):
+        """km/h ÷ 3.6 × 地点の係数"""
+        assert adjust_wind(10, "田ノ原湿原") == 1.1
+        assert adjust_wind(10, "大阿原湿原") == 1.9
+        assert adjust_wind(10, "戦場ヶ原") == 2.5
+        assert adjust_wind(10, "美ヶ原高原") == 2.8
+        assert adjust_wind(10, "未知の地点") == 2.8
 
     def test_all_factors_in_range(self):
         """補正係数は 0 < factor <= 1 の範囲であること"""
@@ -146,7 +154,7 @@ class TestRimeType:
     def test_kappabashi_registered(self):
         spot = get_spot_by_name("上高地河童橋")
         assert spot is not None and spot["name"] == "河童橋(上高地)"
-        assert get_wind_factor("河童橋(上高地)") == 0.2
+        assert get_wind_factor("河童橋(上高地)") == get_wind_factor("田代湿原(上高地)")
         assert get_spot_attributes("河童橋")["pattern"] == "E"
 
     def test_kappabashi_not_in_recommend(self):

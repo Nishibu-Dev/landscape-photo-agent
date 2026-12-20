@@ -29,7 +29,7 @@ FOG_PATTERN_SUMMARY = {
     "E": f"谷筋派(谷筋×水域近接)。緩和なしで共通3条件({FOG_COMMON})。全条件そろえば 70%",
     None: f"パターンなし。地形による緩和なしで共通3条件({FOG_COMMON})。全条件そろえば 70%",
 }
-RIDGE_NOTE = "尾根沿い(稜線上・峠)のため霧は出にくく(原則20%以下)、代わりに雲海とガス(雲中)を予測する"
+RIDGE_NOTE = "尾根沿い(稜線上・峠)のため霧は溜まりにくい。霧の確率は出さず、代わりに雲海とガス(雲中)を予測する"
 
 RIME_TYPE_DESCRIPTION = {
     RIME_TYPE_SPRING: "凍らない湧水・梓川の水蒸気が、乾いた晴れの夜に冷えた枝に凍りつくタイプ。"
@@ -77,7 +77,7 @@ def _rime_logic_lines(rime_type: str) -> list[str]:
             f"  夜全体: 明け方を含む連続成立が{w.WETLAND_RIME_LONG_RUN_HOURS}時間以上かどうかで判定",
             f"  「惜しい」: 明け方の時刻に、1条件だけが湿度{m['氷に対する湿度']:g}ポイント・下層雲{m['下層雲']:g}ポイント・"
             f"気温{m['気温']:g}℃・風速{m['風速']:g}m/s 以内で足りない",
-            "  風速の上限は暫定。これまでの霧氷ありの夜は、風速が最大でも約1.4m/s(踊場)だったため",
+            "  風速の上限は暫定。これまでの霧氷ありの夜は、風速が最大でも約1.1m/sだったため",
             f"  乾いていく夜: 0時→6時で T-Td が {w.WETLAND_RIME_DRYING_SPREAD:g}℃ 以上広がったら"
             f" {w.WETLAND_RIME_DRYING_DOWNGRADE_STEPS}段階格下げ",
             *_grades_text(w.WETLAND_RIME_GRADES),
@@ -119,7 +119,7 @@ def _overview() -> dict:
 
 def explain_spot_logic(spot_name: str) -> dict:
     """
-    このBot(FORESTA)の予測ロジック(霧・霧氷・凝華の判定基準)を説明するための情報を返す。
+    このBot(FORESTA)の予測ロジック(霧・霧氷の判定基準)を説明するための情報を返す。
 
     Args:
         spot_name: 地点名(例: 上高地, 田ノ原, 河童橋)。全体の概要が知りたいときは "全体"。
@@ -163,12 +163,9 @@ def explain_spot_logic(spot_name: str) -> dict:
     if "稜線上" in tags or "峠" in tags:
         lines.append(f"  {RIDGE_NOTE}")
     lines += _rime_logic_lines(get_rime_type(sname))
-    lines.append("■凝華(ダイヤモンドダスト): 気温 ≦ -10℃ かつ 風速 ≦ 2m/s かつ 快晴")
-    if sname == "田ノ原湿原":
-        lines.append("  田ノ原は冷気溜まりになりやすく、快晴・無風・-10℃以下なら凝華の確率を特に高く見積もる")
     prio = attrs.get("phenomena_priority")
     if prio:
-        lines.append("■現象の優先度: " + "、".join(f"{k}={v}" for k, v in prio.items()))
+        lines.append("■現象の優先度: " + "、".join(f"{k}={v}" for k, v in prio.items() if k != "凝華"))
     aliases = [a for a, v in SPOT_ALIASES.items() if v == sname and a != sname]
     if aliases:
         lines.append(f"■別名: {'、'.join(aliases)}")

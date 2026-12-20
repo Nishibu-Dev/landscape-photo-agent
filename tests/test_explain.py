@@ -17,7 +17,7 @@ class TestExplainSpotLogic:
         r = explain_spot_logic("田ノ原")
         assert "湿原・盆地型" in r["text"]
         assert f"氷に対する湿度 ≧ {w.WETLAND_RIME_RHICE_MIN:g}%" in r["text"]
-        assert "凝華" in r["text"]
+        assert "凝華" not in r["text"]   # 凝華の予測値は出さない
 
     def test_kappabashi(self):
         r = explain_spot_logic("河童橋")

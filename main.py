@@ -91,7 +91,10 @@ async def webhook(request: Request, background_tasks: BackgroundTasks):
             logger.info(f"webhook: skip non-text message type={event.get('message', {}).get('type')}")
             continue
 
-        user_id      = event["source"]["userId"]
+        user_id      = event.get("source", {}).get("userId")
+        if not user_id:
+            logger.info("webhook: skip event without userId")
+            continue
         user_message = event["message"]["text"]
         user_id_var.set(user_id)
 
@@ -139,7 +142,7 @@ def _state_delta_text(chunk) -> str:
     state_delta = getattr(actions, "state_delta", None)
     if not state_delta:
         return ""
-    for key in ("prediction_result", "record_result"):
+    for key in ("prediction_result", "record_result", "analysis_result"):
         if key in state_delta:
             val = state_delta[key]
             if isinstance(val, str) and val.strip():

@@ -20,6 +20,7 @@ AGENT_MODELS = {
     "ForecastAgent": MODEL_DEFAULT,
     "RecordAgent": MODEL_DEFAULT,
     "AnalysisAgent": MODEL_DEFAULT,
+    "Commentary": MODEL_DEFAULT,  # 実績分析の考察の文章化(tools/insight.py)
 }
 
 # 思考レベル。質が足りなければ1段上げ、遅い・高いと感じたら1段下げる。
@@ -32,6 +33,8 @@ AGENT_THINKING_LEVELS = {
     "ForecastAgent": "high",
     "RecordAgent": "medium",
     "AnalysisAgent": "medium",
+    # 計算済みの事実を文章にするだけ。数値や要因はPythonで決めている。
+    "Commentary": "low",
 }
 
 

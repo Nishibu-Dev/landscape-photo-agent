@@ -4,7 +4,7 @@ import os
 import httpx
 from datetime import datetime, timezone, timedelta
 import math
-from config.adjustments import get_wind_factor
+from config.adjustments import adjust_wind
 from config.spots import (
     get_rime_type, get_spot_attributes, estimate_rime_type,
     RIME_TYPE_WETLAND, RIME_TYPE_SPRING, RIME_TYPE_DEFAULT,
@@ -67,6 +67,24 @@ def _jst_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=9)))
 
 
+_REQUIRED_HOURLY_KEYS = (
+    "temperature_2m", "dew_point_2m", "relative_humidity_2m", "wind_speed_10m",
+    "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
+)
+
+
+def _is_complete(hourly: dict, i: int) -> bool:
+    """その時刻の値がすべてそろっているか。予報範囲の端などで欠測(None)になることがある。"""
+    return all(hourly[key][i] is not None for key in _REQUIRED_HOURLY_KEYS)
+
+
+def _normalize_offset(target_offset_days: int, now: datetime) -> int:
+    """その日の朝(0)は0〜6時台だけ有効。過ぎていれば翌朝(1)とし、結果を見た後の予測を残さない。"""
+    if target_offset_days <= 0:
+        return 0 if now.hour <= 6 else 1
+    return target_offset_days
+
+
 def _build_target_times(base_date_str: str) -> list[str]:
     """
     base_date_str (YYYY-MM-DD) の前夜21時〜翌日6時のISO時刻文字列リストを作る。
@@ -104,7 +122,7 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
     撮影コンディション予測のため、対象朝の前夜21時〜翌日6時の予報を取得する。
 
     Args:
-        target_offset_days: 何日後の朝を対象とするか。1=翌朝(デフォルト)、2=翌々朝。
+        target_offset_days: 何日後の朝を対象とするか。0=その日の朝(0〜6時台のみ)、1=翌朝(デフォルト)、2=翌々朝。
         main_group: 未登録地点のとき、classify_spot_group の結果か自分で推定した
             メイングループ("湿原系" / "高原系")を渡す。霧氷タイプの推定に使う。登録地点は不要。
         tags: 未登録地点のとき、同じく地形タグのリスト(例: ["盆地地形", "水域近接"])を渡す。
@@ -171,6 +189,9 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
                                main_group: str = "",
                                tags: list[str] | None = None) -> dict:
     """fetch_forecast の本体。記録用に全項目(補正前の風速を含む)を返す。"""
+    now_jst = _jst_now()
+    target_offset_days = _normalize_offset(target_offset_days, now_jst)
+
     params = {
         "latitude": lat,
         "longitude": lng,
@@ -180,7 +201,7 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
             "wind_speed_10m,precipitation"
         ),
         "timezone": "Asia/Tokyo",
-        # past_days=1 で前日分も取得し、パターンC「前日雨リセット」判定に使う
+        # past_days=1 で前日分も取得し、前日降水量と、その日の朝の予測(前夜21時〜)に使う
         "past_days": 1,
         "forecast_days": 3,
         "models": _OPEN_METEO_MODEL,
@@ -197,17 +218,15 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
             data = resp.json()
 
     hourly = data["hourly"]
-    factor = get_wind_factor(spot_name)
 
-    now_jst = _jst_now()
-    # base_date: offset=1 なら今日(今夜21時〜明朝6時)、offset=2 なら明日(明夜21時〜明後朝6時)
+    # base_date: offset=0 なら昨日(昨夜21時〜今朝6時)、offset=1 なら今日(今夜21時〜明朝6時)、offset=2 なら明日(明夜21時〜明後朝6時)
     base_date = (now_jst + timedelta(days=target_offset_days - 1)).strftime("%Y-%m-%d")
     target_times = _build_target_times(base_date)
 
     result_hourly = []
     times = hourly["time"]
     for target in target_times:
-        if target in times:
+        if target in times and _is_complete(hourly, times.index(target)):
             i = times.index(target)
             raw_wind = hourly["wind_speed_10m"][i]
             result_hourly.append({
@@ -215,27 +234,25 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
                 "temp":          hourly["temperature_2m"][i],
                 "dew_point":     hourly["dew_point_2m"][i],
                 "humidity":      hourly["relative_humidity_2m"][i],
-                "wind_raw":      raw_wind,
-                "wind_adjusted": round(raw_wind * factor, 1) if raw_wind is not None else None,
+                "wind_raw":      raw_wind,  # km/h(APIの値のまま)。過去ログと基準を揃えるため換算しない
+                "wind_adjusted": adjust_wind(raw_wind, spot_name),  # m/s
                 "cloud_low":     hourly["cloud_cover_low"][i],
                 "cloud_mid":     hourly["cloud_cover_mid"][i],
                 "cloud_high":    hourly["cloud_cover_high"][i],
             })
 
-    # パターンC「前日雨リセット」判定用に、対象前日(base_date当日0〜20時)の降水量合計を算出。
-    # ForecastAgent はこの値を見て、乾燥湿原の閾値を緩めるか判断する。
+    if not result_hourly:
+        raise ValueError(f"対象の時間帯の予報がまだありません spot={spot_name} base_date={base_date}")
+
+    # 対象前日(base_date当日0〜20時)の降水量合計を算出。
+    # 前日雨で閾値を緩めることはしない(参考値)。
     prev_day_precip = _sum_prev_day_precip(hourly, base_date)
 
-    summary = _build_summary(spot_name, factor, result_hourly, prev_day_precip)
+    summary = _build_summary(spot_name, result_hourly, prev_day_precip)
     # 霧氷は全地点をPythonで機械判定し、結果を要約の末尾に1行で明示する
     # (LLMが数値の読み落としや解釈でぶれるのを防ぐため)。タイプごとに判定を切り替える。
     rime_type, rime_source, rime_terrain = await resolve_rime_type(spot_name, main_group, tags)
-    if rime_type == RIME_TYPE_SPRING:
-        rime_judgement = check_spring_rime(result_hourly)
-    elif rime_type == RIME_TYPE_WETLAND:
-        rime_judgement = check_wetland_rime(result_hourly)
-    else:
-        rime_judgement = check_cloud_rime(result_hourly)
+    rime_judgement = judge_rime(rime_type, result_hourly)
     summary = summary + "\n" + rime_judgement["summary_line"]
     rime_note = _rime_type_note(rime_type, rime_source, rime_terrain)
     if rime_note:
@@ -249,7 +266,7 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
         "elev":       elev,
         "target_date": target_date_str,
         "time_range": TIME_RANGE_LABEL,
-        "prev_day_precip_mm": prev_day_precip,  # 前日降水量合計(mm)。パターンC判定用。
+        "prev_day_precip_mm": prev_day_precip,  # 前日降水量合計(mm)。閾値の変更には使わない参考値。
         "hourly":     result_hourly,
         "summary":    summary,
     }
@@ -263,7 +280,7 @@ async def _fetch_forecast_full(lat: float, lng: float, spot_name: str,
     # ※「おすすめ」一括時は save_snapshot=False で呼ばれ、呼び出し側がまとめ保存する
     #   (並列 read-modify-write による上書き競合を避けるため)。
     # ※ 翌々日予測(offset=2)は精度検証対象外のため保存しない。
-    if save_snapshot and target_offset_days == 1:
+    if save_snapshot and target_offset_days <= 1:
         await _save_prediction_snapshot(result)
 
     return result
@@ -302,11 +319,17 @@ async def fetch_all_forecasts(user_input: str, target_offset_days: int = 1) -> l
 
     Args:
         user_input: ユーザー入力テキスト（resolve_location に渡す）
-        target_offset_days: 何日後の朝を対象とするか。1=翌朝、2=翌々朝。
+        target_offset_days: 何日後の朝を対象とするか。0=その日の朝(0〜6時台のみ)、1=翌朝、2=翌々朝。
     """
-    from tools.location import resolve_location
+    from tools.location import is_recommend_request, recommend_spots, resolve_location
 
-    spots = await resolve_location(user_input)
+    now_jst = _jst_now()
+    target_offset_days = _normalize_offset(target_offset_days, now_jst)
+    if is_recommend_request(user_input):
+        # 月末に季節がずれないよう、今日ではなく予測する朝の月で地点を選ぶ
+        spots = recommend_spots((now_jst + timedelta(days=target_offset_days)).month)
+    else:
+        spots = await resolve_location(user_input)
     if not spots:
         return []
 
@@ -344,7 +367,7 @@ async def fetch_all_forecasts(user_input: str, target_offset_days: int = 1) -> l
     results = list(results)
 
     # 翌日予測のみ predictions.json に保存（翌々日は精度検証対象外）
-    if target_offset_days == 1:
+    if target_offset_days <= 1:
         await _save_prediction_snapshots_bulk(results)
 
     return [_for_llm(r) for r in results]
@@ -372,7 +395,6 @@ async def fetch_historical_weather(
     Returns:
         time_range と hourly_actual を持つ dict。取得できない場合は hourly_actual=[]。
     """
-    factor = get_wind_factor(spot_name)
     # observation_date の「前夜」は前日21時。前夜21時〜当日6時を取得する。
     obs = datetime.strptime(observation_date, "%Y-%m-%d").date()
     eve_date = obs - timedelta(days=1)
@@ -407,7 +429,7 @@ async def fetch_historical_weather(
     times = hourly["time"]
     result = []
     for target in target_times:
-        if target in times:
+        if target in times and _is_complete(hourly, times.index(target)):
             i = times.index(target)
             raw_wind = hourly["wind_speed_10m"][i]
             result.append({
@@ -415,8 +437,8 @@ async def fetch_historical_weather(
                 "temp":       hourly["temperature_2m"][i],
                 "dew_point":  hourly["dew_point_2m"][i],
                 "humidity":   hourly["relative_humidity_2m"][i],
-                "wind":       round(raw_wind * factor, 1),
-                "wind_raw":   raw_wind,
+                "wind":       adjust_wind(raw_wind, spot_name),  # m/s
+                "wind_raw":   raw_wind,  # km/h(APIの値のまま)
                 "cloud_low":  hourly["cloud_cover_low"][i],
                 "cloud_mid":  hourly["cloud_cover_mid"][i],
                 "cloud_high": hourly["cloud_cover_high"][i],
@@ -475,7 +497,7 @@ async def _fetch_hourly_archive(lat: float, lng: float, start_date, end_date) ->
 def _sum_prev_day_precip(hourly: dict, target_today_str: str) -> float:
     """
     対象日の前日(=今日 target_today_str の 0〜20時)の降水量合計(mm)を返す。
-    放射霧パターンC(乾燥湿原)で「前日に雨があれば閾値を緩める」判定に使う。
+    予測の閾値は変えず、地表の湿り具合の参考値として使う。
     precipitation が取得できない場合は 0.0。
     """
     if "precipitation" not in hourly:
@@ -523,12 +545,12 @@ KAMIKOCHI_RIME_GRADES = {
 }
 
 
-def _kamikochi_gaps(td: float, cl: float, w: float) -> dict:
+def _kamikochi_gaps(td: float, cl: float, w: float, lim: dict) -> dict:
     """各条件の不足分(0なら満たしている)。下層雲は「10%未満」なので 10%ちょうどは不足1。"""
     return {
-        "露点": round(max(0.0, td - KAMIKOCHI_RIME_DEWPOINT_MAX), 1),
-        "下層雲": round(cl - KAMIKOCHI_RIME_CLOUD_LOW_MAX + 1, 1) if cl >= KAMIKOCHI_RIME_CLOUD_LOW_MAX else 0.0,
-        "風速": round(max(0.0, w - KAMIKOCHI_RIME_WIND_MAX), 1),
+        "露点": round(max(0.0, td - lim["dew_point"]), 1),
+        "下層雲": round(cl - lim["cloud_low_lt"] + 1, 1) if cl >= lim["cloud_low_lt"] else 0.0,
+        "風速": round(max(0.0, w - lim["wind"]), 1),
     }
 
 
@@ -566,7 +588,7 @@ def _apply_no_freeze(result: dict, head: str, min_temp: float | None) -> dict:
     return out
 
 
-def check_spring_rime(hourly: list[dict]) -> dict:
+def check_spring_rime(hourly: list[dict], limits: dict | None = None, extra=None) -> dict:
     """
     上高地の霧氷特別ルールを時間ごとに判定し、A〜E の区分を返す。
 
@@ -578,7 +600,9 @@ def check_spring_rime(hourly: list[dict]) -> dict:
 
     Returns:
         grade, grade_label, probability, met_hours, longest_run, near_miss, summary_line
+    limits / extra は judge_rime を参照。
     """
+    lim = {**rime_limits(RIME_TYPE_SPRING), **(limits or {})}
     met_times = []          # 成立した時刻(フォーマット: YYYY-MM-DDTHH:MM)
     near_miss = None
     near_miss_score = None
@@ -592,9 +616,11 @@ def check_spring_rime(hourly: list[dict]) -> dict:
         t = h.get("temp")
         if t is not None:
             min_temp = t if min_temp is None else min(min_temp, t)
-            if t > KAMIKOCHI_RIME_TEMP_MAX:
+            if t > lim["temp"]:
                 continue   # 前提条件(氷点下)を満たさない時刻は、成立にも「惜しい」にも数えない
-        gaps = _kamikochi_gaps(td, cl, w)
+        if extra and not extra(h):
+            continue
+        gaps = _kamikochi_gaps(td, cl, w, lim)
         short = {k: v for k, v in gaps.items() if v > 0}
         if not short:
             met_times.append(h["time"])
@@ -625,7 +651,7 @@ def check_spring_rime(hourly: list[dict]) -> dict:
     longest_hhmm = [t[11:16] for t in longest]
     longest_has_dawn = any(t in KAMIKOCHI_RIME_DAWN_HOURS for t in longest_hhmm)
 
-    if longest and len(longest) >= KAMIKOCHI_RIME_LONG_RUN_HOURS:
+    if longest and len(longest) >= lim["long_run"]:
         grade = "A" if longest_has_dawn else "B"
     elif met_times:
         grade = "C"
@@ -635,8 +661,8 @@ def check_spring_rime(hourly: list[dict]) -> dict:
         grade = "E"
     label, prob = KAMIKOCHI_RIME_GRADES[grade]
 
-    rule = (f"氷点下で 露点≦{KAMIKOCHI_RIME_DEWPOINT_MAX:g}℃・下層雲<{KAMIKOCHI_RIME_CLOUD_LOW_MAX:g}%・"
-            f"風速≦{KAMIKOCHI_RIME_WIND_MAX:g}m/s")
+    rule = (f"氷点下で 露点≦{lim['dew_point']:g}℃・下層雲<{lim['cloud_low_lt']:g}%・"
+            f"風速≦{lim['wind']:g}m/s")
     head = f"【湧水型霧氷ルール({rule})】判定{grade}: {label}(霧氷の確率目安 {prob})"
     if not has_data:
         line = f"【湧水型霧氷ルール({rule})】判定不能(データ欠損)"
@@ -670,8 +696,8 @@ check_kamikochi_rime = check_spring_rime
 #   がそろえば成立。撮影は明け方なので、明け方(4〜6時)の成立を重視する。
 #   さらに、0時→6時で T-Td が 1℃以上広がった夜(乾いていく夜)は1段階格下げする。
 #   - 風速(補正後)は 2.0m/s 以下。以前は「風の強い夜にも霧氷が出ている」として上限なしにしていたが、
-#     それは補正前の値(田ノ原で6〜10m/s)の話で、補正後に直すと霧氷ありの夜は最大でも約1.4m/s(踊場)。
-#     データの範囲を大きく超える強風(戦場ヶ原で補正後6m/s超など)を成立させないため上限を入れた(暫定)。
+#     それは補正前の値(田ノ原で6〜10km/h)の話で、補正後に直すと霧氷ありの夜は最大でも約1.1m/s。
+#     データの範囲を大きく超える強風(戦場ヶ原で補正後5m/s超など)を成立させないため上限を入れた(暫定)。
 #   - 湿度は水ではなく氷に対する値で見る(氷点下では、水に対して飽和に近い空気は
 #     氷に対しては過飽和になり、枝に霧氷が積もり続けるため)
 #   閾値は田ノ原5夜・踊場湿原3夜の実績から決めた暫定値。今期の実績で見直す。
@@ -702,17 +728,17 @@ def rh_ice(temp: float, dew_point: float) -> float:
     return 100.0 * e / e_ice
 
 
-def _wetland_gaps(t: float, td: float, cl: float, w: float) -> dict:
+def _wetland_gaps(t: float, td: float, cl: float, w: float, lim: dict) -> dict:
     rhi = rh_ice(t, td)
     return {
-        "気温": round(max(0.0, t - WETLAND_RIME_TEMP_MAX), 1),
-        "氷に対する湿度": round(max(0.0, WETLAND_RIME_RHICE_MIN - rhi), 1),
-        "下層雲": round(max(0.0, WETLAND_RIME_CLOUD_LOW_MIN - cl), 1),
-        "風速": round(max(0.0, w - WETLAND_RIME_WIND_MAX), 1),
+        "気温": round(max(0.0, t - lim["temp"]), 1),
+        "氷に対する湿度": round(max(0.0, lim["rh_ice"] - rhi), 1),
+        "下層雲": round(max(0.0, lim["cloud_low_min"] - cl), 1),
+        "風速": round(max(0.0, w - lim["wind"]), 1),
     }
 
 
-def check_wetland_rime(hourly: list[dict]) -> dict:
+def check_wetland_rime(hourly: list[dict], limits: dict | None = None, extra=None) -> dict:
     """
     湿原・盆地型の霧氷ルールを時間ごとに判定し、A〜D の区分を返す。
 
@@ -721,7 +747,9 @@ def check_wetland_rime(hourly: list[dict]) -> dict:
     C: 明け方は不成立だが、明け方の時刻に1条件だけが小さい幅で足りない(惜しい)
     D: 不成立
     0時→6時で T-Td が1℃以上広がった夜は、1段階格下げ(Dはそのまま)。
+    limits / extra は judge_rime を参照。
     """
+    lim = {**rime_limits(RIME_TYPE_WETLAND), **(limits or {})}
     met_times = []
     near_miss = None
     near_miss_score = None
@@ -736,7 +764,9 @@ def check_wetland_rime(hourly: list[dict]) -> dict:
         hhmm = h["time"][11:16]
         if hhmm in ("00:00", "06:00"):
             spread_at[hhmm] = t - td
-        gaps = _wetland_gaps(t, td, cl, w)
+        if extra and not extra(h):
+            continue
+        gaps = _wetland_gaps(t, td, cl, w, lim)
         short = {k: v for k, v in gaps.items() if v > 0}
         if not short:
             met_times.append(h["time"])
@@ -752,8 +782,8 @@ def check_wetland_rime(hourly: list[dict]) -> dict:
                                  "temp": t, "dew_point": td, "cloud_low": cl,
                                  "rh_ice": round(rh_ice(t, td)), "wind_adjusted": w}
 
-    rule = (f"気温≦{WETLAND_RIME_TEMP_MAX:g}℃・氷に対する湿度≧{WETLAND_RIME_RHICE_MIN:g}%・"
-            f"下層雲≧{WETLAND_RIME_CLOUD_LOW_MIN:g}%・風速≦{WETLAND_RIME_WIND_MAX:g}m/s")
+    rule = (f"気温≦{lim['temp']:g}℃・氷に対する湿度≧{lim['rh_ice']:g}%・"
+            f"下層雲≧{lim['cloud_low_min']:g}%・風速≦{lim['wind']:g}m/s")
     if not has_data:
         return {"rime_type": RIME_TYPE_WETLAND, "grade": None, "grade_label": "判定不能",
                 "probability": None, "met_hours": [], "dawn_run": [], "near_miss": None,
@@ -774,7 +804,7 @@ def check_wetland_rime(hourly: list[dict]) -> dict:
     dawn_runs = [r for r in runs if any(x[11:16] in KAMIKOCHI_RIME_DAWN_HOURS for x in r)]
     dawn_run = [x[11:16] for x in max(dawn_runs, key=len)] if dawn_runs else []
 
-    if len(dawn_run) >= WETLAND_RIME_LONG_RUN_HOURS:
+    if len(dawn_run) >= lim["long_run"]:
         base_grade = "A"
     elif dawn_run:
         base_grade = "B"
@@ -810,11 +840,11 @@ def check_wetland_rime(hourly: list[dict]) -> dict:
     dawn_winds = [h.get("wind_adjusted") if h.get("wind_adjusted") is not None else h.get("wind")
                   for h in hourly if h["time"][11:16] in KAMIKOCHI_RIME_DAWN_HOURS]
     dawn_winds = [x for x in dawn_winds if x is not None]
-    if dawn_winds and max(dawn_winds) > WETLAND_RIME_WIND_MAX:
-        parts.append(f"明け方の風速 最大{max(dawn_winds)}m/s(上限{WETLAND_RIME_WIND_MAX:g}m/sを超える強風)")
+    if dawn_winds and max(dawn_winds) > lim["wind"]:
+        parts.append(f"明け方の風速 最大{max(dawn_winds)}m/s(上限{lim['wind']:g}m/sを超える強風)")
     temps = [h.get("temp") for h in hourly if h.get("temp") is not None]
-    if temps and min(temps) > WETLAND_RIME_TEMP_MAX:
-        parts.append(f"一晩中{WETLAND_RIME_TEMP_MAX:g}℃を下回らない(最低気温 {min(temps)}℃)")
+    if temps and min(temps) > lim["temp"]:
+        parts.append(f"一晩中{lim['temp']:g}℃を下回らない(最低気温 {min(temps)}℃)")
     if spread_change is not None:
         txt = f"0時→6時のT-Td変化 {spread_change:+.1f}℃"
         if downgraded:
@@ -857,7 +887,7 @@ CLOUD_RIME_GRADES = {
 }
 
 
-def check_cloud_rime(hourly: list[dict]) -> dict:
+def check_cloud_rime(hourly: list[dict], limits: dict | None = None, extra=None) -> dict:
     """
     雲中型・未確定の霧氷ルールを時間ごとに判定し、A〜D の区分を返す。
 
@@ -865,7 +895,9 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
     B: 明け方に成立しているが、その連続が3時間未満
     C: 明け方は不成立だが、明け方の時刻に1条件だけが小さい幅で足りない(惜しい)
     D: 不成立(一晩中 -1℃ を下回らない夜は必ずここ)
+    limits / extra は judge_rime を参照。
     """
+    lim = {**rime_limits(RIME_TYPE_DEFAULT), **(limits or {})}
     met_times = []
     near_miss = None
     near_miss_score = None
@@ -875,10 +907,12 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
         if t is None or td is None:
             continue
         temps.append(t)
+        if extra and not extra(h):
+            continue
         hhmm = h["time"][11:16]
         gaps = {
-            "気温": round(max(0.0, t - CLOUD_RIME_TEMP_MAX), 1),
-            "T-Td": round(max(0.0, (t - td) - CLOUD_RIME_SPREAD_MAX), 1),
+            "気温": round(max(0.0, t - lim["temp"]), 1),
+            "T-Td": round(max(0.0, (t - td) - lim["t_td"]), 1),
         }
         short = {k: v for k, v in gaps.items() if v > 0}
         if not short:
@@ -894,7 +928,7 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
                     near_miss = {"time": hhmm, "condition": name, "shortfall": gap,
                                  "temp": t, "dew_point": td}
 
-    rule = f"気温≦{CLOUD_RIME_TEMP_MAX:g}℃・T-Td≦{CLOUD_RIME_SPREAD_MAX:g}℃"
+    rule = f"気温≦{lim['temp']:g}℃・T-Td≦{lim['t_td']:g}℃"
     if not temps:
         return {"rime_type": RIME_TYPE_DEFAULT, "grade": None, "grade_label": "判定不能",
                 "probability": None, "met_hours": [], "dawn_run": [], "near_miss": None,
@@ -914,7 +948,7 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
     dawn_runs = [r for r in runs if any(x[11:16] in KAMIKOCHI_RIME_DAWN_HOURS for x in r)]
     dawn_run = [x[11:16] for x in max(dawn_runs, key=len)] if dawn_runs else []
 
-    if len(dawn_run) >= CLOUD_RIME_LONG_RUN_HOURS:
+    if len(dawn_run) >= lim["long_run"]:
         grade = "A"
     elif dawn_run:
         grade = "B"
@@ -934,8 +968,8 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
         unit = "℃"
         parts.append(f"明け方で最も惜しいのは{near_miss['time']}: {near_miss['condition']}があと"
                      f"{near_miss['shortfall']}{unit}不足 (T:{near_miss['temp']}℃, Td:{near_miss['dew_point']}℃)")
-    if min_temp > CLOUD_RIME_TEMP_MAX:
-        parts.append(f"一晩中{CLOUD_RIME_TEMP_MAX:g}℃を下回らない(最低気温 {min_temp}℃)")
+    if min_temp > lim["temp"]:
+        parts.append(f"一晩中{lim['temp']:g}℃を下回らない(最低気温 {min_temp}℃)")
 
     # 強風の朝は、できるとしても樹氷(エビのしっぽ)寄り。成立〜惜しい(A〜C)のときだけ添える。
     # 風速は、成立していれば明け方(4〜6時)のうち成立した時刻、そうでなければ明け方全体の最大を見る。
@@ -962,10 +996,58 @@ def check_cloud_rime(hourly: list[dict]) -> dict:
     return _apply_no_freeze(result, f"【雲中型霧氷ルール({rule})】", min_temp)
 
 
-def _build_summary(spot_name: str, factor: float, hourly: list,
-                   prev_day_precip: float = 0.0) -> str:
+# ---------------------------------------------------------------------------
+# 霧氷タイプごとの判定の入り口。予測(fetch_forecast)と実績分析(tools/insight.py)の
+# 両方がここを通るため、閾値や判定方法を変えても予測と分析がずれない。
+# ---------------------------------------------------------------------------
+# 「出る」予測とみなす判定区分(いずれも成立。確率の目安が50%前後以上)
+RIME_ESTABLISHED_GRADES = {
+    RIME_TYPE_SPRING: ("A", "B", "C"),
+    RIME_TYPE_WETLAND: ("A", "B"),
+    RIME_TYPE_DEFAULT: ("A", "B"),
+}
+
+
+def rime_limits(rime_type: str) -> dict:
+    """霧氷タイプの成立条件の閾値と、判定Aに必要な連続時間(long_run)を返す。"""
+    if rime_type == RIME_TYPE_SPRING:
+        return {
+            "temp": KAMIKOCHI_RIME_TEMP_MAX,
+            "dew_point": KAMIKOCHI_RIME_DEWPOINT_MAX,
+            "cloud_low_lt": KAMIKOCHI_RIME_CLOUD_LOW_MAX,
+            "wind": KAMIKOCHI_RIME_WIND_MAX,
+            "long_run": KAMIKOCHI_RIME_LONG_RUN_HOURS,
+        }
+    if rime_type == RIME_TYPE_WETLAND:
+        return {
+            "temp": WETLAND_RIME_TEMP_MAX,
+            "rh_ice": WETLAND_RIME_RHICE_MIN,
+            "cloud_low_min": WETLAND_RIME_CLOUD_LOW_MIN,
+            "wind": WETLAND_RIME_WIND_MAX,
+            "long_run": WETLAND_RIME_LONG_RUN_HOURS,
+        }
+    return {
+        "temp": CLOUD_RIME_TEMP_MAX,
+        "t_td": CLOUD_RIME_SPREAD_MAX,
+        "long_run": CLOUD_RIME_LONG_RUN_HOURS,
+    }
+
+
+def judge_rime(rime_type: str, hourly: list[dict], limits: dict | None = None, extra=None) -> dict:
+    """
+    霧氷タイプに応じた判定を行う。
+
+    limits と extra は、実績分析で条件を変えて試すときだけ使う。
+      limits: rime_limits の一部を置き換える閾値
+      extra: 1時間分のデータを受け取り、追加の条件を満たすかを返す関数
+    """
+    checks = {RIME_TYPE_SPRING: check_spring_rime, RIME_TYPE_WETLAND: check_wetland_rime}
+    return checks.get(rime_type, check_cloud_rime)(hourly, limits, extra)
+
+
+def _build_summary(spot_name: str, hourly: list, prev_day_precip: float = 0.0) -> str:
     lines = [f"■{spot_name}"]
-    # 前日降水はパターンC判定の材料になるため明示
+    # 前日降水は地表の湿り具合の参考になるため明示
     lines.append(f"[前日降水量(当日0-20時)合計: {prev_day_precip}mm]")
     for h in hourly:
         t_td = (round(h["temp"] - h["dew_point"], 1)
@@ -1076,24 +1158,8 @@ async def _save_prediction_snapshots_bulk(forecast_results: list[dict]) -> None:
     if not records:
         return
 
-    from tools.storage import read_json, write_json  # 遅延import(循環回避)
+    from tools.storage import append_many_to_json_list  # 遅延import(循環回避)
     try:
-        try:
-            data = await read_json(PREDICTIONS_FILE_ID)
-        except Exception:
-            data = {"predictions": []}
-
-        # ラッパー形式 {"predictions":[...]} と素の list の両方に対応
-        if isinstance(data, dict):
-            data.setdefault("predictions", [])
-            if not isinstance(data["predictions"], list):
-                data["predictions"] = []
-            data["predictions"].extend(records)
-        elif isinstance(data, list):
-            data.extend(records)
-        else:
-            data = {"predictions": records}
-
-        await write_json(PREDICTIONS_FILE_ID, data)
+        await append_many_to_json_list(PREDICTIONS_FILE_ID, records)
     except Exception:
         logger.warning(f"save_prediction_snapshots_bulk failed ({len(records)}件)", exc_info=True)
