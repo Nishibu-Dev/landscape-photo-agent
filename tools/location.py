@@ -18,6 +18,7 @@ import json
 import httpx
 from datetime import datetime, timezone, timedelta
 
+from config.season import is_rime_season
 from config.spots import get_spot_by_name, DEFAULT_SPOTS, SUMMER_RECOMMEND_EXCLUDE
 from tools.logger import get_logger
 
@@ -28,21 +29,17 @@ def _jst_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=9)))
 
 
-def _is_summer_fog_season(month: int) -> bool:
-    """霧シーズン(5-10月)かどうかを判定する。"""
-    return 5 <= month <= 10
+def recommend_spots(month: int) -> list[dict]:
+    """「おすすめ」対象地点を季節に応じて返す。month は予測する朝の月。
 
-
-def _recommend_spots(month: int) -> list[dict]:
-    """「おすすめ」対象地点を季節に応じて返す。
-
-    夏場(5-10月, 霧シーズン)は SUMMER_RECOMMEND_EXCLUDE の地点を除外する
-    (霧のニーズが低いため)。11-4月(霧氷シーズン)は DEFAULT_SPOTS 全地点を返す。
+    霧シーズン(4-10月)は SUMMER_RECOMMEND_EXCLUDE の地点を除外する
+    (霧のニーズが低いため)。霧氷シーズン(11-3月)は DEFAULT_SPOTS 全地点を返す。
     DEFAULT_SPOTS 自体からは除外しないため、個別指定の予測には影響しない。
     """
-    if _is_summer_fog_season(month):
-        return [s for s in DEFAULT_SPOTS if s["name"] not in SUMMER_RECOMMEND_EXCLUDE]
-    return list(DEFAULT_SPOTS)
+    if is_rime_season(month):
+        return list(DEFAULT_SPOTS)
+    return [s for s in DEFAULT_SPOTS if s["name"] not in SUMMER_RECOMMEND_EXCLUDE]
+
 
 # spot_groups.json の Drive ファイルID。未設定ならキャッシュ機能は無効化(座標解決は動く)。
 SPOT_GROUPS_FILE_ID = os.environ.get("SPOT_GROUPS_FILE_ID", "")
@@ -52,12 +49,16 @@ PLACES_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 ELEVATION_URL = "https://maps.googleapis.com/maps/api/elevation/json"
 
 
+# これだけでは地点を特定できない言葉
+_GENERIC_WORDS = {"湿原", "高原", "牧場", "ヶ原", "原"}
+
+
 async def resolve_location(user_input: str) -> list[dict]:
     """
     ユーザー入力から対象地点リストを返す。
 
     - 「おすすめ」を含む → DEFAULT_SPOTS のうち季節に応じた対象地点
-      (夏場は SUMMER_RECOMMEND_EXCLUDE の地点を除く。詳細は _recommend_spots 参照)
+      (霧シーズンは SUMMER_RECOMMEND_EXCLUDE の地点を除く。詳細は recommend_spots 参照)
     - 登録済み地点名（エイリアス含む）→ 該当の1地点
     - 未知の地点名 → Maps API で座標・標高を解決して1地点返す(is_unknown=True)。
       Maps が使えない/見つからない/地点名と判断できない場合は空リスト。
@@ -68,10 +69,12 @@ async def resolve_location(user_input: str) -> list[dict]:
       文章が渡ってきた場合の保険として、依頼語の除去と最低限の妥当性チェックを行う。
     """
     text = user_input.strip()
+    if not text or text in _GENERIC_WORDS:
+        return []  # 部分一致で無関係な登録地点に当たるのを防ぐ
 
     # 「おすすめ」系は部分一致で判定(「おすすめスポットの予測をお願いします」等にも対応)
-    if any(kw in text for kw in ("おすすめ", "オススメ", "お勧め", "オススメスポット")):
-        return _recommend_spots(_jst_now().month)
+    if is_recommend_request(text):
+        return recommend_spots(_jst_now().month)
 
     # 1) 手動シード(登録地点・エイリアス)を最優先(原文のまま)
     spot = get_spot_by_name(text)
@@ -85,6 +88,8 @@ async def resolve_location(user_input: str) -> list[dict]:
 
     # 3) 未知地点解決の前に、依頼語・動詞を除去して地点名らしさを抽出
     cleaned = _sanitize_place_query(text)
+    if cleaned in _GENERIC_WORDS:
+        return []
     # 登録地点名がサニタイズ後に一致することもあるので再チェック
     spot = get_spot_by_name(cleaned)
     if spot:
@@ -144,6 +149,11 @@ def _looks_like_place_name(text: str) -> bool:
     if any(w in text for w in leftover):
         return False
     return True
+
+
+def is_recommend_request(text: str) -> bool:
+    """「おすすめ」の一括予測の依頼か。"""
+    return any(kw in text for kw in ("おすすめ", "オススメ", "お勧め"))
 
 
 async def geocode_unknown_spot(place_name: str) -> dict | None:
@@ -360,34 +370,26 @@ async def save_auto_classification(
         # キャッシュ先が無い場合でも予測自体は続行できるよう、保存はスキップ。
         return {"status": "skipped", "reason": "SPOT_GROUPS_FILE_ID未設定"}
 
-    from tools.storage import read_json, write_json
-    try:
-        data = await read_json(SPOT_GROUPS_FILE_ID)
-        if not isinstance(data, dict):
-            data = {}
-    except Exception:
-        logger.exception(f"save_auto_classification: spot_groups.json 読み込み失敗 spot={spot_name}")
-        data = {}
-
-    data.setdefault("spot_attributes", {})
-    auto = data.get("auto_classified")
-    # dict 形式に統一して保存(参照が速く、重複も防げる)
-    if not isinstance(auto, dict):
-        auto = _auto_map({"auto_classified": auto}) if auto else {}
-
-    auto[spot_name] = {
+    entry = {
         "name": spot_name,
         "main_group": main_group,
         "tags": tags,
         "pattern": pattern,
         "phenomena_priority": phenomena_priority,
     }
-    data["auto_classified"] = auto
 
+    def _add_entry(data):
+        data = data if isinstance(data, dict) else {}
+        data.setdefault("spot_attributes", {})
+        # dict 形式に統一して保存(参照が速く、重複も防げる)
+        data["auto_classified"] = {**_auto_map(data), spot_name: entry}
+        return data
+
+    from tools.storage import update_json
     try:
-        await write_json(SPOT_GROUPS_FILE_ID, data)
+        await update_json(SPOT_GROUPS_FILE_ID, _add_entry)
     except Exception as e:
-        logger.exception(f"save_auto_classification: spot_groups.json 書き込み失敗 spot={spot_name}")
+        logger.exception(f"save_auto_classification: spot_groups.json 更新失敗 spot={spot_name}")
         return {"status": "error", "reason": str(e)}
 
     return {"status": "ok", "cached": spot_name}

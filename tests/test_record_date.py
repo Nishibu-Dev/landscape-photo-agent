@@ -4,6 +4,9 @@
 # _resolve_date は内部で datetime.now(JST) を呼ぶため、
 # テストでは freezegun 等は使わず「固定日付を渡せる下位関数」を直接テストする。
 
+import asyncio
+
+import agents.record as record
 from datetime import date, timedelta
 import pytest
 
@@ -136,3 +139,39 @@ class TestScoreFromState:
     def test_unknown(self):
         assert _score_from_state("不明") == -1
         assert _score_from_state("バッチリ") == -1
+
+
+class TestJapaneseAndFullDates:
+    def test_full_date(self):
+        assert _resolve_date("2025/12/19") == "2025-12-19"
+        assert _resolve_date("2025年12月9日") == "2025-12-09"
+
+    def test_month_day_is_same_as_slash(self):
+        assert _resolve_date("5月10日") == _resolve_date("5/10")
+
+    def test_this_morning(self):
+        assert _resolve_date("今朝") == _resolve_date("今日")
+
+
+class TestSaveActualFailure:
+    ARGS = dict(rime_ice="あり", deposition="不明", radiation_fog="不明", unkai="不明",
+                fog="不明", light="不明", note="")
+
+    def test_unreadable_date_asks_user(self):
+        result = asyncio.run(record.save_actual(spot_name="田ノ原", date="昨夜", **self.ARGS))
+        assert result["status"] == "error"
+        assert "読み取れません" in result["message"]
+
+    def test_write_failure_is_not_reported_as_saved(self, monkeypatch):
+        async def fail(*_):
+            raise TimeoutError
+
+        async def weather(**_):
+            return {"hourly_actual": []}
+
+        monkeypatch.setattr(record, "ACTUALS_FILE_ID", "f")
+        monkeypatch.setattr(record, "append_to_json_list", fail)
+        monkeypatch.setattr(record, "fetch_historical_weather", weather)
+        result = asyncio.run(record.save_actual(spot_name="田ノ原", date="今日", **self.ARGS))
+        assert result["status"] == "error"
+        assert "saved" not in result

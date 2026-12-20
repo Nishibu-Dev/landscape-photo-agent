@@ -2,7 +2,7 @@ import asyncio
 import os
 import httpx
 from datetime import datetime, timezone, timedelta
-from config.adjustments import get_wind_factor
+from config.adjustments import adjust_wind, get_wind_factor, kmh_to_ms
 from tools.logger import get_logger
 
 logger = get_logger(__name__)
@@ -50,6 +50,24 @@ def _jst_now() -> datetime:
     return datetime.now(timezone(timedelta(hours=9)))
 
 
+_REQUIRED_HOURLY_KEYS = (
+    "temperature_2m", "dew_point_2m", "relative_humidity_2m", "wind_speed_10m",
+    "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
+)
+
+
+def _is_complete(hourly: dict, i: int) -> bool:
+    """その時刻の値がすべてそろっているか。予報範囲の端などで欠測(None)になることがある。"""
+    return all(hourly[key][i] is not None for key in _REQUIRED_HOURLY_KEYS)
+
+
+def _normalize_offset(target_offset_days: int, now: datetime) -> int:
+    """その日の朝(0)は0〜6時台だけ有効。過ぎていれば翌朝(1)とし、結果を見た後の予測を残さない。"""
+    if target_offset_days <= 0:
+        return 0 if now.hour <= 6 else 1
+    return target_offset_days
+
+
 def _build_target_times(base_date_str: str) -> list[str]:
     """
     base_date_str (YYYY-MM-DD) の前夜21時〜翌日6時のISO時刻文字列リストを作る。
@@ -69,12 +87,15 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
     撮影コンディション予測のため、対象朝の前夜21時〜翌日6時の予報を取得する。
 
     Args:
-        target_offset_days: 何日後の朝を対象とするか。1=翌朝(デフォルト)、2=翌々朝。
+        target_offset_days: 何日後の朝を対象とするか。0=その日の朝(0〜6時台のみ)、1=翌朝(デフォルト)、2=翌々朝。
     save_snapshot=True のとき、取得結果を predictions.json に即保存する。
     「おすすめ」一括(fetch_all_forecasts)では並列書き込みの競合を避けるため
     False で呼び、呼び出し側が最後にまとめて1回だけ保存する。
     翌々日予測(target_offset_days=2)では精度検証対象外のため保存しない。
     """
+    now_jst = _jst_now()
+    target_offset_days = _normalize_offset(target_offset_days, now_jst)
+
     params = {
         "latitude": lat,
         "longitude": lng,
@@ -84,7 +105,7 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
             "wind_speed_10m,precipitation"
         ),
         "timezone": "Asia/Tokyo",
-        # past_days=1 で前日分も取得し、パターンC「前日雨リセット」判定に使う
+        # past_days=1 で前日分も取得し、前日降水量と、その日の朝の予測(前夜21時〜)に使う
         "past_days": 1,
         "forecast_days": 3,
         "models": "jma_msm",
@@ -98,15 +119,14 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
     hourly = data["hourly"]
     factor = get_wind_factor(spot_name)
 
-    now_jst = _jst_now()
-    # base_date: offset=1 なら今日(今夜21時〜明朝6時)、offset=2 なら明日(明夜21時〜明後朝6時)
+    # base_date: offset=0 なら昨日(昨夜21時〜今朝6時)、offset=1 なら今日(今夜21時〜明朝6時)、offset=2 なら明日(明夜21時〜明後朝6時)
     base_date = (now_jst + timedelta(days=target_offset_days - 1)).strftime("%Y-%m-%d")
     target_times = _build_target_times(base_date)
 
     result_hourly = []
     times = hourly["time"]
     for target in target_times:
-        if target in times:
+        if target in times and _is_complete(hourly, times.index(target)):
             i = times.index(target)
             raw_wind = hourly["wind_speed_10m"][i]
             result_hourly.append({
@@ -114,15 +134,18 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
                 "temp":          hourly["temperature_2m"][i],
                 "dew_point":     hourly["dew_point_2m"][i],
                 "humidity":      hourly["relative_humidity_2m"][i],
-                "wind_raw":      raw_wind,
-                "wind_adjusted": round(raw_wind * factor, 1),
+                "wind_raw":      raw_wind,  # km/h(APIの値のまま)。過去ログと基準を揃えるため換算しない
+                "wind_adjusted": adjust_wind(raw_wind, spot_name),  # m/s
                 "cloud_low":     hourly["cloud_cover_low"][i],
                 "cloud_mid":     hourly["cloud_cover_mid"][i],
                 "cloud_high":    hourly["cloud_cover_high"][i],
             })
 
-    # パターンC「前日雨リセット」判定用に、対象前日(base_date当日0〜20時)の降水量合計を算出。
-    # ForecastAgent はこの値を見て、乾燥湿原の閾値を緩めるか判断する。
+    if not result_hourly:
+        raise ValueError(f"対象の時間帯の予報がまだありません spot={spot_name} base_date={base_date}")
+
+    # 対象前日(base_date当日0〜20時)の降水量合計を算出。
+    # 前日雨で閾値を緩めることはしない(参考値)。
     prev_day_precip = _sum_prev_day_precip(hourly, base_date)
 
     summary = _build_summary(spot_name, factor, result_hourly, prev_day_precip)
@@ -135,7 +158,7 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
         "elev":       elev,
         "target_date": target_date_str,
         "time_range": TIME_RANGE_LABEL,
-        "prev_day_precip_mm": prev_day_precip,  # 前日降水量合計(mm)。パターンC判定用。
+        "prev_day_precip_mm": prev_day_precip,  # 前日降水量合計(mm)。閾値の変更には使わない参考値。
         "hourly":     result_hourly,
         "summary":    summary,
     }
@@ -146,7 +169,7 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
     # ※「おすすめ」一括時は save_snapshot=False で呼ばれ、呼び出し側がまとめ保存する
     #   (並列 read-modify-write による上書き競合を避けるため)。
     # ※ 翌々日予測(offset=2)は精度検証対象外のため保存しない。
-    if save_snapshot and target_offset_days == 1:
+    if save_snapshot and target_offset_days <= 1:
         await _save_prediction_snapshot(result)
 
     return result
@@ -158,11 +181,17 @@ async def fetch_all_forecasts(user_input: str, target_offset_days: int = 1) -> l
 
     Args:
         user_input: ユーザー入力テキスト（resolve_location に渡す）
-        target_offset_days: 何日後の朝を対象とするか。1=翌朝、2=翌々朝。
+        target_offset_days: 何日後の朝を対象とするか。0=その日の朝(0〜6時台のみ)、1=翌朝、2=翌々朝。
     """
-    from tools.location import resolve_location
+    from tools.location import is_recommend_request, recommend_spots, resolve_location
 
-    spots = await resolve_location(user_input)
+    now_jst = _jst_now()
+    target_offset_days = _normalize_offset(target_offset_days, now_jst)
+    if is_recommend_request(user_input):
+        # 月末に季節がずれないよう、今日ではなく予測する朝の月で地点を選ぶ
+        spots = recommend_spots((now_jst + timedelta(days=target_offset_days)).month)
+    else:
+        spots = await resolve_location(user_input)
     if not spots:
         return []
 
@@ -188,7 +217,7 @@ async def fetch_all_forecasts(user_input: str, target_offset_days: int = 1) -> l
     results = list(results)
 
     # 翌日予測のみ predictions.json に保存（翌々日は精度検証対象外）
-    if target_offset_days == 1:
+    if target_offset_days <= 1:
         await _save_prediction_snapshots_bulk(results)
 
     return results
@@ -216,7 +245,6 @@ async def fetch_historical_weather(
     Returns:
         time_range と hourly_actual を持つ dict。取得できない場合は hourly_actual=[]。
     """
-    factor = get_wind_factor(spot_name)
     # observation_date の「前夜」は前日21時。前夜21時〜当日6時を取得する。
     obs = datetime.strptime(observation_date, "%Y-%m-%d").date()
     eve_date = obs - timedelta(days=1)
@@ -251,7 +279,7 @@ async def fetch_historical_weather(
     times = hourly["time"]
     result = []
     for target in target_times:
-        if target in times:
+        if target in times and _is_complete(hourly, times.index(target)):
             i = times.index(target)
             raw_wind = hourly["wind_speed_10m"][i]
             result.append({
@@ -259,8 +287,8 @@ async def fetch_historical_weather(
                 "temp":       hourly["temperature_2m"][i],
                 "dew_point":  hourly["dew_point_2m"][i],
                 "humidity":   hourly["relative_humidity_2m"][i],
-                "wind":       round(raw_wind * factor, 1),
-                "wind_raw":   raw_wind,
+                "wind":       adjust_wind(raw_wind, spot_name),  # m/s
+                "wind_raw":   raw_wind,  # km/h(APIの値のまま)
                 "cloud_low":  hourly["cloud_cover_low"][i],
                 "cloud_mid":  hourly["cloud_cover_mid"][i],
                 "cloud_high": hourly["cloud_cover_high"][i],
@@ -319,7 +347,7 @@ async def _fetch_hourly_archive(lat: float, lng: float, start_date, end_date) ->
 def _sum_prev_day_precip(hourly: dict, target_today_str: str) -> float:
     """
     対象日の前日(=今日 target_today_str の 0〜20時)の降水量合計(mm)を返す。
-    放射霧パターンC(乾燥湿原)で「前日に雨があれば閾値を緩める」判定に使う。
+    予測の閾値は変えず、地表の湿り具合の参考値として使う。
     precipitation が取得できない場合は 0.0。
     """
     if "precipitation" not in hourly:
@@ -339,7 +367,7 @@ def _sum_prev_day_precip(hourly: dict, target_today_str: str) -> float:
 def _build_summary(spot_name: str, factor: float, hourly: list,
                    prev_day_precip: float = 0.0) -> str:
     lines = [f"■{spot_name}（風速補正係数: x{factor}）"]
-    # 前日降水はパターンC判定の材料になるため明示
+    # 前日降水は地表の湿り具合の参考になるため明示
     lines.append(f"[前日降水量(当日0-20時)合計: {prev_day_precip}mm]")
     for h in hourly:
         t_td = round(h["temp"] - h["dew_point"], 1)
@@ -347,7 +375,7 @@ def _build_summary(spot_name: str, factor: float, hourly: list,
             f"{h['time']}: "
             f"T:{h['temp']}℃, Td:{h['dew_point']}℃, T-Td:{t_td}℃, "
             f"H:{h['humidity']}%, "
-            f"W:{h['wind_adjusted']}m/s(補正後/{h['wind_raw']}m/s生値), "
+            f"W:{h['wind_adjusted']}m/s(補正後/{kmh_to_ms(h['wind_raw'])}m/s生値), "
             f"C_Low:{h['cloud_low']}%, C_Mid:{h['cloud_mid']}%, C_High:{h['cloud_high']}%"
         )
     return "\n".join(lines)
@@ -447,24 +475,8 @@ async def _save_prediction_snapshots_bulk(forecast_results: list[dict]) -> None:
     if not records:
         return
 
-    from tools.storage import read_json, write_json  # 遅延import(循環回避)
+    from tools.storage import append_many_to_json_list  # 遅延import(循環回避)
     try:
-        try:
-            data = await read_json(PREDICTIONS_FILE_ID)
-        except Exception:
-            data = {"predictions": []}
-
-        # ラッパー形式 {"predictions":[...]} と素の list の両方に対応
-        if isinstance(data, dict):
-            data.setdefault("predictions", [])
-            if not isinstance(data["predictions"], list):
-                data["predictions"] = []
-            data["predictions"].extend(records)
-        elif isinstance(data, list):
-            data.extend(records)
-        else:
-            data = {"predictions": records}
-
-        await write_json(PREDICTIONS_FILE_ID, data)
+        await append_many_to_json_list(PREDICTIONS_FILE_ID, records)
     except Exception:
         logger.warning(f"save_prediction_snapshots_bulk failed ({len(records)}件)", exc_info=True)

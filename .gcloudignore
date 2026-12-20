@@ -1,0 +1,16 @@
+# Cloud Run へ送らないファイル（gcloud run deploy --source . で使われる）
+.gcloudignore
+.git
+.gitignore
+.DS_Store
+.claude/
+.pytest_cache/
+.venv*/
+venv/
+__pycache__/
+*.pyc
+.env
+*.env
+out/
+scripts/
+tests/

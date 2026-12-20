@@ -1,7 +1,13 @@
 # tests/test_weather.py
 # tools/weather.py の純粋関数テスト
 
+import asyncio
+from datetime import datetime
+
 from tools.weather import (
+    _normalize_offset,
+    _REQUIRED_HOURLY_KEYS,
+    _is_complete,
     _build_target_times,
     _sum_prev_day_precip,
     _get_elev_registered,
@@ -75,3 +81,67 @@ class TestGetElevRegistered:
 
     def test_unknown_spot(self):
         assert _get_elev_registered("白駒池") is None
+
+
+# =============================================
+# 欠測の扱い
+# =============================================
+
+class TestIsComplete:
+    def test_missing_value(self):
+        hourly = {k: [1.0, 1.0] for k in _REQUIRED_HOURLY_KEYS}
+        hourly["wind_speed_10m"] = [1.0, None]
+        assert _is_complete(hourly, 0) is True
+        assert _is_complete(hourly, 1) is False
+
+
+# =============================================
+# 対象の朝の決定
+# =============================================
+
+def _forecast_env(monkeypatch, now):
+    import tools.weather as weather
+
+    called = []
+
+    async def fetch(**kwargs):
+        called.append(kwargs)
+        return {"spot_name": kwargs["spot_name"]}
+
+    async def save(_):
+        called.append("saved")
+
+    monkeypatch.setattr(weather, "_jst_now", lambda: now)
+    monkeypatch.setattr(weather, "fetch_forecast", fetch)
+    monkeypatch.setattr(weather, "_save_prediction_snapshots_bulk", save)
+    monkeypatch.setattr(weather.asyncio, "sleep", _no_sleep)
+    return weather, called
+
+
+async def _no_sleep(_):
+    return None
+
+
+class TestTargetMorning:
+    def test_same_morning_only_before_seven(self):
+        assert _normalize_offset(0, datetime(2026, 1, 15, 1)) == 0
+        assert _normalize_offset(0, datetime(2026, 1, 15, 6, 59)) == 0
+        assert _normalize_offset(0, datetime(2026, 1, 15, 7)) == 1
+        assert _normalize_offset(1, datetime(2026, 1, 15, 1)) == 1
+        assert _normalize_offset(2, datetime(2026, 1, 15, 1)) == 2
+
+    def test_recommend_uses_month_of_target_morning(self, monkeypatch):
+        for now, offset, count in (
+            (datetime(2026, 3, 31, 20), 1, 9),    # 4/1 の朝 → 霧シーズン
+            (datetime(2026, 10, 31, 20), 1, 10),  # 11/1 の朝 → 霧氷シーズン
+            (datetime(2026, 10, 30, 20), 2, 10),
+            (datetime(2026, 11, 1, 1), 0, 10),
+        ):
+            weather, _ = _forecast_env(monkeypatch, now)
+            assert len(asyncio.run(weather.fetch_all_forecasts("おすすめ", offset))) == count
+
+    def test_same_morning_is_saved_but_day_after_tomorrow_is_not(self, monkeypatch):
+        for offset, saved in ((0, True), (1, True), (2, False)):
+            weather, called = _forecast_env(monkeypatch, datetime(2026, 1, 15, 1))
+            asyncio.run(weather.fetch_all_forecasts("おすすめ", offset))
+            assert ("saved" in called) is saved
