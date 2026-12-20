@@ -21,7 +21,7 @@ from google import genai
 
 from config.models import generate_content_config_for, model_for
 from config.rules import MIN_RUN_HOURS, MIN_SAMPLES
-from config.spots import RIME_TYPE_SPRING
+from config.spots import RIME_TYPE_DEFAULT, RIME_TYPE_SPRING, RIME_TYPE_WETLAND
 from tools.explain import RIME_TYPE_DESCRIPTION
 from tools.logger import get_logger
 from tools.weather import RIME_ESTABLISHED_GRADES, judge_rime, rh_ice, rime_limits
@@ -165,7 +165,6 @@ def _cause(day: dict, rule: dict) -> str:
     """予測値から考えられる要因。当てはまらなければ無理に決めず「要因ははっきりせず」。"""
     points, base, rime_type = day["points"], rule["conditions"], rule["rime_type"]
     predicted = _predicts(day, rule)
-    ridge = "cloud_low_min" in base and not rime_type
 
     def cold(p):
         return not rime_type or _meets(p, "temp", base["temp"])
@@ -173,8 +172,6 @@ def _cause(day: dict, rule: dict) -> str:
     if day["occurred"]:
         if predicted and rime_type == RIME_TYPE_SPRING:
             return "川の蒸気タイプ"
-        if predicted and ridge:
-            return "雲の中タイプ"
         if _lasts(points, lambda p: cold(p) and _ge(p, "cloud_low", IN_CLOUD_CLOUD_LOW)
                   and _meets(p, "t_td", IN_CLOUD_T_TD)):
             return "雲の中タイプ"
@@ -185,8 +182,6 @@ def _cause(day: dict, rule: dict) -> str:
 
     if predicted:
         return "条件はそろったが出ず"
-    if ridge:
-        return "下層雲が少ない"
 
     def many(predicate):
         return sum(1 for p in points if predicate(p)) >= MANY_HOURS
@@ -196,9 +191,11 @@ def _cause(day: dict, rule: dict) -> str:
 
     cloudy = many(lambda p: _ge(p, "cloud_low", CLOUDY_CLOUD_LOW))
     if rime_type and not _lasts(points, cold):
-        return "雲で冷え込み不足" if cloudy else "冷え込み不足"
+        # 湿原・盆地型は雲が多いことも成立条件なので、雲を出なかった理由にしない
+        return "雲で冷え込み不足" if cloudy and rime_type != RIME_TYPE_WETLAND else "冷え込み不足"
     if misses("cloud_low_lt") or (misses("dew_point") and cloudy):
-        return "雲で冷え込み不足"
+        # 霧氷でここに来るのは気温の条件を満たした夜なので、冷え込み不足とは言わない
+        return "下層雲が多い" if rime_type else "雲で冷え込み不足"
     if misses("t_td") or misses("humidity") or misses("rh_ice"):
         return "雲で冷え込み不足" if cloudy and not rime_type else "乾燥"
     if rime_type and _judge(day, rule).get("downgraded"):
@@ -345,6 +342,12 @@ def describe_rule(rule: dict) -> str:
     return " / ".join(f"{CONDITIONS[k][0]}{_fmt_threshold(k, v)}" for k, v in rule["conditions"].items())
 
 
+def is_duration(condition: str) -> bool:
+    """利用者が指定した条件名が、継続時間を指しているか。"""
+    name = unicodedata.normalize("NFKC", condition or "")
+    return "時間" in name or "継続" in name
+
+
 def parse_change(rule: dict, condition: str, value: str) -> dict | None:
     """利用者が指定した条件名と値を変更案にする。読み取れない・あり得ない値なら None。"""
     name = unicodedata.normalize("NFKC", condition or "").lower().replace(" ", "")
@@ -365,7 +368,7 @@ def parse_change(rule: dict, condition: str, value: str) -> dict | None:
         key = "wind"
     elif "雲" in name:
         key = next((k for k in rule["conditions"] if k.startswith("cloud_low")), "cloud_low")
-    elif "時間" in name or "継続" in name:
+    elif is_duration(name):
         key = DURATION
     else:
         return None
@@ -453,14 +456,24 @@ def build_facts(days, rule, phenomenon, spot_name) -> str:
     return "\n".join(lines)
 
 
+# 下層雲が霧氷・霧にどう働くかは地点のタイプで逆になるため、考察の指示を分ける。キーは霧氷タイプ(霧は None)
+CLOUD_NOTES = {
+    None: "雲の中に入って霧が出た可能性と、雲で放射冷却が効かず出なかった可能性の両方がある",
+    RIME_TYPE_SPRING: "下層雲が少ない晴れた夜ほど出やすい。下層雲が多い日に出なかった場合は、"
+                      "雲が多かったことを理由にし、冷え込み不足とは書かない",
+    RIME_TYPE_WETLAND: "下層雲は湿った空気を保つ側に働き、ある程度多いほうが出やすい。"
+                       "雲が多いことを出なかった理由にしない",
+    RIME_TYPE_DEFAULT: "雲の中に入ると出やすい。出なかった理由を雲にするのは、"
+                       "要因が「雲で冷え込み不足」の日だけにする",
+}
+
 COMMENTARY_PROMPT = """あなたは風景写真の撮影条件に詳しい気象アナリストです。
 以下の「事実」だけを使い、実績と当時の予測値の関係について日本語で考察を書いてください。
 
 書き方:
 - 2〜4段落、全体で350文字以内。箇条書き・見出し・記号による装飾は使わない
 - 現象が出た日と出なかった日の違いを、条件が続いた時間と時間帯、明け方に向けた変化から述べる
-- 下層雲が多い日は、雲の中に入って現象が出た可能性と、雲で放射冷却が効かず
-  出なかった可能性を、その日の「考えられる要因」に沿って書き分ける
+- 下層雲の影響は次の説明と、その日の「考えられる要因」に沿って書く: {cloud_note}
 - 出なかった日は、何が足りなかったかを述べる
 - 片方の日しか無い場合は比較せず、ある方の傾向だけを述べる
 - 要因は断定せず「可能性があります」「考えられます」とする
@@ -517,8 +530,9 @@ def _fallback_commentary(days, rule, phenomenon) -> str:
 
 async def write_commentary(days, rule, phenomenon, spot_name) -> str:
     facts = build_facts(days, rule, phenomenon, spot_name)
+    prompt = COMMENTARY_PROMPT.replace("{cloud_note}", CLOUD_NOTES[rule["rime_type"]])
     try:
-        text = await asyncio.wait_for(_generate(COMMENTARY_PROMPT + facts), COMMENTARY_TIMEOUT_SECONDS)
+        text = await asyncio.wait_for(_generate(prompt + facts), COMMENTARY_TIMEOUT_SECONDS)
         text = text.replace("**", "").strip()
         if text and _only_known_numbers(text, facts, len(days)):
             return text
@@ -623,6 +637,22 @@ def build_change_report(days, rule, change, phenomenon, spot_name) -> str:
     if note:
         lines += ["", note]
     return "\n".join(lines)
+
+
+def proposal_data(days, rule, change) -> dict:
+    """提案を保存するためのデータ。後から集計できるよう、文章ではなく値で残す。"""
+    return {
+        "change": {
+            "condition": change["key"],
+            "before": _current_value(rule, change),
+            "after": change["value"],
+            "text": describe_change(rule, change),
+        },
+        "rule_before": rule,
+        # tp=出ると判定して出た fp=出ると判定したが出ず fn=出ないと判定したが出た tn=出ないと判定して出ず
+        "result_before": evaluate(days, rule),
+        "result_after": evaluate(days, _apply(rule, change)),
+    }
 
 
 def _is_same(a: dict | None, b: dict | None) -> bool:

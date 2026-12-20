@@ -2,6 +2,7 @@
 # 考察・ルール変更の効果・管理者への提案のテスト
 
 import asyncio
+import json
 from types import SimpleNamespace
 
 import tools.analysis as analysis
@@ -112,7 +113,7 @@ class TestCause:
         assert self._cause(_day(True, **cold), SPRING) == "川の蒸気タイプ"
         # T-Td が大きいことを「乾燥」の理由にしない
         assert self._cause(_day(False, temp=-9, t_td=3, cloud_low=0), SPRING) == "露点が高め"
-        assert self._cause(_day(False, temp=-12, t_td=5, cloud_low=70), SPRING) == "雲で冷え込み不足"
+        assert self._cause(_day(False, temp=-12, t_td=5, cloud_low=70), SPRING) == "下層雲が多い"
         assert self._cause(_day(False, **{**cold, "wind": 3}), SPRING) == "風が強い"
 
     def test_wetland_type(self):
@@ -132,15 +133,30 @@ class TestCause:
         for spot in (SPOT, "田ノ原湿原"):
             assert not insight._predicts(_day(True, temp=-12, t_td=5, cloud_low=0), get_rule(spot, "霧氷"))
 
-    def test_ridge_fog_is_gas(self):
-        spot = "美ヶ原高原"
-        assert self._cause(_day(True, cloud_low=95, t_td=3), spot, "霧") == "雲の中タイプ"
-        assert self._cause(_day(False, cloud_low=40), spot, "霧") == "下層雲が少ない"
-        change = insight.parse_change(get_rule(spot, "霧"), "下層雲", "80")
-        assert insight.describe_change(get_rule(spot, "霧"), change) == "下層雲 90%以上 → 80%以上"
+    def test_cloud_is_not_blamed_where_rime_needs_cloud(self):
+        assert self._cause(_day(False, temp=-1, cloud_low=90), WETLAND) == "冷え込み不足"
+
+    def test_commentary_cloud_note_follows_type(self, monkeypatch):
+        prompts = []
+
+        async def generate(prompt):
+            prompts.append(prompt)
+            return ""
+
+        monkeypatch.setattr(insight, "_generate", generate)
+        for spot, phenomenon in ((SPRING, "霧氷"), (WETLAND, "霧氷"), (SPOT, "霧氷"), (SPOT, "霧")):
+            rule = get_rule(spot, phenomenon)
+            asyncio.run(insight.write_commentary([_day(True)], rule, phenomenon, spot))
+            assert insight.CLOUD_NOTES[rule["rime_type"]] in prompts[-1]
+            assert "{cloud_note}" not in prompts[-1]
+        assert len(set(prompts)) == 4
+
+    def test_ridge_fog_is_same_as_other_spots(self):
+        assert get_rule("美ヶ原高原", "霧") == get_rule("乗鞍高原", "霧")
+        assert self._cause(_day(True, cloud_low=95), "美ヶ原高原", "霧") == "雲の中タイプ"
 
     def test_unregistered_spot(self):
-        assert get_rule("未登録の山", "霧", None, ["稜線上"]) == get_rule("美ヶ原高原", "霧")
+        assert get_rule("未登録の山", "霧", None) == get_rule("美ヶ原高原", "霧")
         assert get_rule("未登録の湿原", "霧氷", rime_type="湿原・盆地型") == get_rule(WETLAND, "霧氷")
 
     def test_fog(self):
@@ -256,7 +272,7 @@ class TestCommentary:
 
 
 class TestTools:
-    def _setup(self, monkeypatch, admin="Uadmin", push_ok=True):
+    def _setup(self, monkeypatch, admin="Uadmin", push_ok=True, save_ok=True, knowledge="kid"):
         actuals, predictions = [], {}
         for i, d in enumerate(_eleven_days()):
             date = f"2026-01-{i + 1:02d}"
@@ -271,6 +287,15 @@ class TestTools:
         # 同じ日の記録し直し。件数に二重に数えないこと
         actuals.append({**actuals[0], "recorded_at": "2026-01-02T00:00"})
         sent = []
+        self.saved = []
+
+        async def append(file_id, record):
+            if not save_ok:
+                raise RuntimeError("x")
+            self.saved.append((file_id, record))
+
+        monkeypatch.setattr(analysis, "append_to_json_list", append)
+        monkeypatch.setattr(analysis, "KNOWLEDGE_FILE_ID", knowledge)
 
         async def spots(_):
             return [{"name": SPOT}]
@@ -322,10 +347,51 @@ class TestTools:
         assert sent[0][0] == "Uadmin"
         assert "T-Td 1.5℃以下 → 2℃以下" in sent[0][1]
         assert "コメント: 曇りでも付いた" in sent[0][1]
+        assert "保存できませんでした" not in sent[0][1]
 
-        # 二重送信しない
+        # knowledge.json にも保存する
+        (file_id, record), = self.saved
+        assert file_id == "kid"
+        assert record["spot_name"] == SPOT and record["phenomenon"] == "霧氷"
+        assert record["change"] == {"condition": "t_td", "before": 1.5, "after": 2.0,
+                                    "text": "T-Td 1.5℃以下 → 2℃以下"}
+        assert record["result_before"] == {"tp": 4, "fp": 1, "fn": 2, "tn": 4}
+        assert record["result_after"] == {"tp": 6, "fp": 1, "fn": 0, "tn": 4}
+        assert record["comment"] == "曇りでも付いた" and record["status"] == "未確認"
+        assert "Uadmin" not in json.dumps(record, ensure_ascii=False)
+
+        # 二重に送信・保存しない
         assert self._propose(context)["status"] == "no_proposal"
-        assert len(sent) == 1
+        assert len(sent) == 1 and len(self.saved) == 1
+
+    def test_save_failure_does_not_stop_notification(self, monkeypatch):
+        for options in ({"save_ok": False}, {"knowledge": ""}):
+            sent = self._setup(monkeypatch, **options)
+            context = SimpleNamespace(state={}, invocation_id="turn1")
+            self._simulate(context)
+            context.invocation_id = "turn2"
+            result = self._propose(context)
+            assert result["status"] == "ok" and "保存" not in result["message"]
+            assert len(sent) == 1 and "knowledge.json に保存できませんでした" in sent[0][1]
+
+    def test_rime_duration_is_declined_with_reason(self, monkeypatch):
+        self._setup(monkeypatch)
+        context = SimpleNamespace(state={}, invocation_id="turn1")
+        for value in ("2", "9", ""):
+            result = asyncio.run(analysis.simulate_rule_change(SPOT, "霧氷", "継続時間", value, context))
+            assert result["status"] == "need_condition"
+            assert "確率の高さを決める条件" in result["message"] and "T-Td" in result["message"]
+        assert self._propose(context)["status"] == "no_proposal"
+
+    def test_retry_after_push_failure_saves_once(self, monkeypatch):
+        sent = self._setup(monkeypatch, push_ok=False)
+        context = SimpleNamespace(state={}, invocation_id="turn1")
+        self._simulate(context)
+        context.invocation_id = "turn2"
+        message = self._propose(context)["message"]
+        assert "管理者に連絡できませんでした" in message and "保存" not in message
+        assert self._propose(context)["status"] == "error"
+        assert len(sent) == 2 and len(self.saved) == 1
 
     def test_failed_simulation_discards_old_proposal(self, monkeypatch):
         self._setup(monkeypatch)

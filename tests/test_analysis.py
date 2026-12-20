@@ -325,10 +325,8 @@ class TestSummaryUsesSpotRule:
         assert "条件: T-Td1℃以下 / 湿度95%以上 / 風速1.5m/s以下" in self._report("大阿原湿原", "霧")
         assert "条件: T-Td1.5℃以下 / 湿度90%以上 / 風速1.5m/s以下" in self._report("田代湿原(上高地)", "霧")
 
-    def test_ridge_uses_gas_condition(self):
-        report = self._report("美ヶ原高原", "霧")
-        assert "条件: 下層雲90%以上" in report
-        assert "01-18  下層雲：0h" in report
+    def test_ridge_uses_common_condition(self):
+        assert "条件: T-Td1.5℃以下 / 湿度90%以上 / 風速1.5m/s以下" in self._report("美ヶ原高原", "霧")
 
     def test_kamikochi_rime_ignores_humidity(self):
         assert "条件: 気温0℃以下 / 露点-15℃以下 / 下層雲10%未満 / 風速2m/s以下\n※" in self._report("田代湿原(上高地)", "霧氷")

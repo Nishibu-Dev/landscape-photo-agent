@@ -19,6 +19,17 @@ import sys
 trace_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("trace_id", default="-")
 user_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("user_id", default="-")
 
+# 1回の発話の処理中に起きた ERROR 以上のログ。tools/alert.py が管理者への通知に使う。
+# None のときは集めない。
+error_records_var: contextvars.ContextVar[list | None] = contextvars.ContextVar("error_records", default=None)
+
+
+class _ErrorCollector(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        records = error_records_var.get()
+        if records is not None and getattr(record, "notify", True):
+            records.append(record)
+
 
 class _JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -40,6 +51,7 @@ def get_logger(name: str) -> logging.Logger:
         handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(_JsonFormatter())
         logger.addHandler(handler)
+        logger.addHandler(_ErrorCollector(level=logging.ERROR))
         logger.setLevel(logging.INFO)
         logger.propagate = False
     return logger

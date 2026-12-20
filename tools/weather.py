@@ -131,8 +131,12 @@ async def fetch_forecast(lat: float, lng: float, spot_name: str,
     False で呼び、呼び出し側が最後にまとめて1回だけ保存する。
     翌々日予測(target_offset_days=2)では精度検証対象外のため保存しない。
     """
-    result = await _fetch_forecast_full(lat, lng, spot_name, save_snapshot, target_offset_days,
-                                        main_group=main_group, tags=tags)
+    try:
+        result = await _fetch_forecast_full(lat, lng, spot_name, save_snapshot, target_offset_days,
+                                            main_group=main_group, tags=tags)
+    except Exception:
+        logger.exception(f"fetch_forecast failed spot={spot_name}")
+        raise
     return _for_llm(result)
 
 
@@ -423,7 +427,7 @@ async def fetch_historical_weather(
             hourly = None
 
     if hourly is None:
-        logger.warning(f"fetch_historical_weather: no data available spot={spot_name} observation_date={observation_date}")
+        logger.error(f"fetch_historical_weather: no data available spot={spot_name} observation_date={observation_date}")
         return {"time_range": TIME_RANGE_LABEL, "hourly_actual": [], "prev_day_precip_mm": 0.0}
 
     times = hourly["time"]
@@ -1135,7 +1139,7 @@ async def _save_prediction_snapshot(forecast_result: dict) -> None:
     try:
         await append_to_json_list(PREDICTIONS_FILE_ID, record)
     except Exception:
-        logger.warning(f"save_prediction_snapshot failed for {record['spot_name']}", exc_info=True)
+        logger.exception(f"save_prediction_snapshot failed spot={record['spot_name']}")
 
 
 async def _save_prediction_snapshots_bulk(forecast_results: list[dict]) -> None:
@@ -1162,4 +1166,4 @@ async def _save_prediction_snapshots_bulk(forecast_results: list[dict]) -> None:
     try:
         await append_many_to_json_list(PREDICTIONS_FILE_ID, records)
     except Exception:
-        logger.warning(f"save_prediction_snapshots_bulk failed ({len(records)}件)", exc_info=True)
+        logger.exception(f"save_prediction_snapshots_bulk failed ({len(records)}件)")

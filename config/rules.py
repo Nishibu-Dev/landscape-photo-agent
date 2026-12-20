@@ -19,20 +19,16 @@ FOG_BY_PATTERN = {
     "B": {"t_td": 2, "humidity": 90, "wind": 1.5},
     "C": {"t_td": 1, "humidity": 95, "wind": 1.5},
 }
-# 尾根沿い(稜線上・峠)の「霧」は、予測ではガス(雲中)にあたる。instruction の目安「下層雲90%以上」を使う。
-FOG_RIDGE = {"cloud_low_min": 90}
-RIDGE_TAGS = {"稜線上", "峠"}
 
 
 def get_rule(
     spot_name: str,
     phenomenon: str,
     pattern: str | None = None,
-    tags: list[str] | None = None,
     rime_type: str | None = None,
 ) -> dict:
     """
-    地点・現象の判定ルールを返す。pattern / tags / rime_type は未登録地点の場合だけ使う。
+    地点・現象の判定ルールを返す。pattern / rime_type は未登録地点の場合だけ使う。
 
     conditions: 同じ時刻にすべて満たすべき条件
     min_hours: 続いてほしい時間。霧はこの時間以上続けば「出る」、霧氷は判定Aの条件になる
@@ -44,9 +40,6 @@ def get_rule(
         conditions = rime_limits(resolved)
         return {"conditions": conditions, "min_hours": conditions.pop("long_run"), "rime_type": resolved}
 
-    attributes = attributes or {"pattern": pattern, "tags": tags}
-    if RIDGE_TAGS & set(attributes["tags"] or []):
-        conditions = dict(FOG_RIDGE)
-    else:
-        conditions = dict(FOG_BY_PATTERN.get(attributes["pattern"], FOG_COMMON))
+    pattern = attributes["pattern"] if attributes else pattern
+    conditions = dict(FOG_BY_PATTERN.get(pattern, FOG_COMMON))
     return {"conditions": conditions, "min_hours": MIN_RUN_HOURS, "rime_type": None}

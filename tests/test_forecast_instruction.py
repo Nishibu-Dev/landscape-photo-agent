@@ -31,3 +31,10 @@ class TestForecastInstruction:
 
     def test_ebi_note_for_strong_wind(self):
         assert "樹氷(エビのしっぽ)になりやすい" in INS and "確率は判定行どおりのまま" in INS
+
+    def test_ridge_forecasts_fog_too(self):
+        assert "霧の行は出さず" not in INS and "霧の行を出さず" not in INS
+        assert "霧の行に続けて" in INS and "原則20%以下" not in INS
+
+    def test_same_day_morning_is_supported(self):
+        assert "その日の朝（0時〜6時台に聞かれた場合）、翌朝" in INS

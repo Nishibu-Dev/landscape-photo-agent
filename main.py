@@ -12,6 +12,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types as genai_types
 
 from agents.coordinator import root_agent
+from tools.alert import notify_collected_errors, start_collecting
 from tools.line_client import push_message
 from tools.logger import get_logger, trace_id_var, user_id_var
 # 利用ログ記録は GAS 受付係側に移管したため Cloud Run では扱わない。
@@ -119,7 +120,11 @@ async def _handle_message(user_id: str, user_message: str, trace_id: str):
     logger.info(f"_handle_message start: user={user_id[:8]}... msg={user_message!r}")
 
     # --- ADK 本体処理 ---
-    await _process_message(user_id, user_message)
+    start_collecting()
+    try:
+        await _process_message(user_id, user_message)
+    finally:
+        await notify_collected_errors()
     logger.info("_handle_message end")
 
 
@@ -227,7 +232,7 @@ async def _process_message(user_id: str, user_message: str):
         if reply_text:
             await push_message(user_id, reply_text)
         else:
-            logger.warning("reply_text is empty, sending fallback message")
+            logger.error("reply_text is empty, sending fallback message")
             await push_message(
                 user_id,
                 "⚠️ 応答を取得できませんでした。もう一度お試しください。",

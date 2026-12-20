@@ -14,7 +14,8 @@
 #       保持しているが、分析対象として集計するのは0時〜6時の7時点のみ。
 #     レポート末尾の考察・ルールの見直し候補は tools/insight.py で作る。
 #   - simulate_rule_change: 条件を1つ変えた場合の的中率の変化を計算する（実際のルールは変えない）。
-#   - propose_rule_change_to_admin: 直前に計算した変更案を管理者の LINE に送る。
+#   - propose_rule_change_to_admin: 直前に計算した変更案を管理者の LINE に送り、
+#     knowledge.json にも保存する。
 #   - save_fog_knowledge / load_fog_knowledge: 利用者が見つけた霧のパターンを
 #     地点別にノウハウとして fog_knowledge.json に蓄積・参照する。
 #
@@ -47,6 +48,7 @@ logger = get_logger(__name__)
 ACTUALS_FILE_ID = os.environ.get("ACTUALS_FILE_ID", "")
 PREDICTIONS_FILE_ID = os.environ.get("PREDICTIONS_FILE_ID", "")
 FOG_KNOWLEDGE_FILE_ID = os.environ.get("FOG_KNOWLEDGE_FILE_ID", "")
+KNOWLEDGE_FILE_ID = os.environ.get("KNOWLEDGE_FILE_ID", "")  # ルール変更の提案の保存先
 
 # ルール変更の提案を受け取る管理者の LINE ユーザーID
 ADMIN_LINE_USER_ID = os.environ.get("ADMIN_LINE_USER_ID", "")
@@ -491,7 +493,7 @@ def _example_change(rule: dict) -> str:
         return "T-Tdを1.8℃にして"
     if "dew_point" in conditions:
         return "露点を-13℃にして"
-    return "下層雲を30%にして" if rule["rime_type"] else "下層雲を80%にして"
+    return "下層雲を30%にして"
 
 
 def _follow_up_question(results: list[dict]) -> str:
@@ -526,9 +528,8 @@ def _collect_nights(
 def _days_and_rule(spot_name: str, nights: list[_NightRecord], phenomenon: str) -> tuple[list[dict], dict]:
     """予測と組み合わせられた日と、その地点の今のルールを返す。"""
     pattern = next((n.pattern for n in nights if n.pattern), None)
-    tags = next((n.tags for n in nights if n.tags), [])
     rime_type = next((n.rime_type for n in nights if n.has_prediction), None)
-    rule = get_rule(spot_name, phenomenon, pattern, tags, rime_type)
+    rule = get_rule(spot_name, phenomenon, pattern, rime_type)
     return [n.to_day() for n in nights if n.has_prediction], rule
 
 
@@ -560,7 +561,7 @@ async def simulate_rule_change(
     Args:
         spot_name: 地点名（例: 踊場湿原）
         phenomenon: "霧" または "霧氷"
-        condition: 変える条件。"気温" / "T-Td" / "湿度" / "風速" / "下層雲" / "露点" / "継続時間"。
+        condition: 変える条件。"気温" / "T-Td" / "湿度" / "風速" / "下層雲" / "露点" / "継続時間"（霧のみ）。
             ユーザーが条件を指定せず「はい」とだけ答えた場合は空文字 ""（レポートの見直し候補を使う）
         value: 変更後の数値（例: "1.8"、"-8"）。指定が無ければ空文字 ""
 
@@ -598,6 +599,13 @@ async def simulate_rule_change(
         change = insight.suggest_change(days, rule)
         if change is None:
             return {"status": "need_condition", "message": ask}
+    elif target == RIME and insight.is_duration(condition):
+        # 霧氷の継続時間は判定AとBなどの境目で、どちらも「出る」と数えるため、的中率に表れない
+        return {
+            "status": "need_condition",
+            "message": f"霧氷の継続時間は、出るかどうかではなく確率の高さを決める条件のため、"
+                       f"的中率では良し悪しを比べられません。ほかの条件でお試しください。\n{ask}",
+        }
     else:
         change = insight.parse_change(rule, condition, value)
         if change is None:
@@ -608,6 +616,11 @@ async def simulate_rule_change(
     report = insight.build_change_report(days, rule, change, target, resolved_name)
     tool_context.state[PENDING_PROPOSAL_KEY] = {
         "report": report,
+        "record": {
+            "spot_name": resolved_name,
+            "phenomenon": target,
+            **insight.proposal_data(days, rule, change),
+        },
         "invocation_id": tool_context.invocation_id,
     }
     return {
@@ -621,7 +634,7 @@ async def simulate_rule_change(
 
 async def propose_rule_change_to_admin(comment: str, tool_context: ToolContext) -> dict:
     """
-    直前に simulate_rule_change で計算した変更案を、管理者の LINE に送る。
+    直前に simulate_rule_change で計算した変更案を、管理者の LINE に送り、Drive の knowledge.json にも保存する。
     「ルール変更を管理者に提案しますか？」に、ユーザーが同意した場合だけ呼び出すこと。
     ルールが自動で変わることはない。
 
@@ -640,19 +653,65 @@ async def propose_rule_change_to_admin(comment: str, tool_context: ToolContext) 
             "status": "need_confirmation",
             "message": f"{pending['report']}\n\nルール変更を管理者に提案しますか？",
         }
-    if not ADMIN_LINE_USER_ID:
-        logger.error("propose_rule_change_to_admin: ADMIN_LINE_USER_ID が未設定です")
-        return {"status": "error", "message": "管理者の送信先が設定されていないため、提案を送れませんでした。"}
+    # 保存の失敗は管理者だけに、連絡の失敗は利用者だけに伝える
+    comment = comment.strip()
+    saved = pending.get("saved") or await _save_proposal(pending["record"], comment)
+    text = f"📩 予測ルールの変更提案\n\n{pending['report']}\n\nコメント: {comment or 'なし'}"
+    if not saved:
+        text += "\n\n⚠️ この提案は knowledge.json に保存できませんでした。必要であれば、この内容を控えておいてください。"
+    sent = await _notify_admin(text)
 
-    text = f"📩 予測ルールの変更提案\n\n{pending['report']}\n\nコメント: {comment.strip() or 'なし'}"
-    if not await push_message(ADMIN_LINE_USER_ID, text):
-        return {"status": "error", "message": "管理者への送信に失敗しました。時間をおいてもう一度お試しください。"}
+    if not sent:
+        # 保存もできなかった提案は、内容が失われないようエラーの通知に載せる
+        logger.error(
+            f"propose_rule_change_to_admin: 連絡失敗 spot={pending['record']['spot_name']}",
+            extra={"attachment": "" if saved else text},
+        )
+        # やり直したときに二重に保存しないよう、保存できたかどうかを残しておく
+        tool_context.state[PENDING_PROPOSAL_KEY] = {**pending, "saved": saved}
+        return {
+            "status": "error",
+            "message": "管理者に連絡できませんでした。時間をおいてもう一度お試しください。",
+        }
 
     tool_context.state[PENDING_PROPOSAL_KEY] = None
     return {
         "status": "ok",
         "message": "ルール変更を管理者に提案しました。管理者が確認するまで、今のルールのまま予測します。",
     }
+
+
+async def _notify_admin(text: str) -> bool:
+    if not ADMIN_LINE_USER_ID:
+        logger.error("propose_rule_change_to_admin: ADMIN_LINE_USER_ID が未設定です")
+        return False
+    return await push_message(ADMIN_LINE_USER_ID, text)
+
+
+# 保存の失敗は提案の連絡に書き添えるため、エラーの通知には重ねて載せない
+PROPOSAL_LOG = {"notify": False}
+
+
+async def _save_proposal(record: dict, comment: str) -> bool:
+    """提案を knowledge.json に追記する。提案した利用者の LINE ユーザーIDは保存しない。"""
+    if not KNOWLEDGE_FILE_ID:
+        logger.error("propose_rule_change_to_admin: KNOWLEDGE_FILE_ID が未設定です", extra=PROPOSAL_LOG)
+        return False
+    now = _jst_now()
+    record = {
+        "id": f"proposal_{now.strftime('%Y%m%d%H%M%S%f')}_{record['spot_name']}",
+        "type": "rule_proposal",
+        **record,
+        "comment": comment,
+        "proposed_at": now.isoformat(),
+        "status": "未確認",  # 管理者が採用・見送りを決めたら手で書き換える
+    }
+    try:
+        await append_to_json_list(KNOWLEDGE_FILE_ID, record)
+    except Exception:
+        logger.exception(f"propose_rule_change_to_admin: 保存失敗 spot={record['spot_name']}", extra=PROPOSAL_LOG)
+        return False
+    return True
 
 
 async def _load_fog_knowledge_raw() -> list[dict]:

@@ -46,6 +46,7 @@ landscape-photo-agent/
 │   ├── insight.py           # 考察・要因・的中率の計算（数値は決定的に計算し、LLM は文章化のみ）
 │   ├── explain.py           # explain_spot_logic（予測ロジックの説明。PhotoConcierge が使う）
 │   ├── line_client.py       # LINE Push API（push_message）
+│   ├── alert.py             # エラーを管理者の LINE に通知（ERROR のログを発話ごとに集めて送る）
 │   └── logger.py            # Cloud Logging 向け構造化ロガー（trace_id/user_id を ContextVar で伝搬）
 ├── config/
 │   ├── spots.py             # DEFAULT_SPOTS（10地点）, EXTRA_SPOTS, SPOT_ALIASES, SPOT_ATTRIBUTES
@@ -93,12 +94,13 @@ landscape-photo-agent/
 | 変数名 | 用途 |
 |---|---|
 | `LINE_CHANNEL_ACCESS_TOKEN` | LINE Push API 用トークン |
-| `ADMIN_LINE_USER_ID` | 予測ルールの変更提案を受け取る管理者の LINE ユーザーID |
+| `ADMIN_LINE_USER_ID` | 予測ルールの変更提案とエラー通知を受け取る管理者の LINE ユーザーID |
 | `LINE_CHANNEL_SECRET` | LINE 署名検証用（現構成では GAS 中継のため検証スキップ） |
 | `PREDICTIONS_FILE_ID` | predictions.json の Google Drive ファイル ID |
 | `ACTUALS_FILE_ID` | actuals.json の Google Drive ファイル ID |
 | `SPOT_GROUPS_FILE_ID` | spot_groups.json の Drive ファイル ID（自動分類キャッシュ） |
 | `FOG_KNOWLEDGE_FILE_ID` | fog_knowledge.json の Drive ファイル ID |
+| `KNOWLEDGE_FILE_ID` | knowledge.json の Drive ファイル ID（予測ルールの変更提案の保存先） |
 | `GOOGLE_MAPS_API_KEY` | Places API + Elevation API 用 |
 | `GOOGLE_API_KEY` | Gemini API キー（ADK が内部で使用） |
 | `VERIFY_LINE_SIGNATURE` | `true` にすると LINE 署名検証を有効化（通常は不要） |
@@ -111,6 +113,7 @@ landscape-photo-agent/
 | `actuals.json` | 撮影実績（観測結果 + 実況気象） | `agents/record.py` の `save_actual` が保存 |
 | `spot_groups.json` | 地点属性（手動シード + 自動分類キャッシュ） | `tools/location.py` が参照・保存 |
 | `fog_knowledge.json` | ノウハウメモ（ユーザーの自由記述） | `tools/analysis.py` が保存・参照 |
+| `knowledge.json` | 予測ルールの変更提案（変更前後の条件・的中の内訳・コメント・確認状況） | `tools/analysis.py` が保存（管理者の LINE にも通知） |
 
 ### 予測ログの保存タイミング
 
@@ -156,7 +159,7 @@ ForecastAgent の instruction に直接埋め込み済み。地形タグとパ�
 | D 湖畔派 | 湖畔 × 水域近接 | （登録地点なし。未知地点で該当） |
 | E 谷筋派 | 谷筋 × 水域近接 | 田代湿原(上高地), 河童橋(上高地) |
 
-稜線上・峠タグの地点（美ヶ原高原, 千畳敷カール）は霧の行を出さず、雲海/ガス(雲中)で予測。実績分析の「霧」はガスの条件（下層雲90%以上）で検証する。
+稜線上・峠タグの地点（美ヶ原高原, 千畳敷カール）は、他の地点と同じ条件の霧に加えて、雲海/ガス(雲中)も予測する。実績分析の「霧」も共通3条件で検証する。
 
 凝華の予測値は出さず、霧氷の判定にも使わない。実績の凝華ありは、霧氷の一種として「霧氷あり」に数える。
 
@@ -216,7 +219,7 @@ gcloud run deploy landscape-photo-agent \
 - **ログ**: `tools/logger.py` の `get_logger(__name__)` を使う。`print()` は使わない
 - **非同期**: tools の関数は `async def` で書く（Drive API / 外部 API 呼び出しのため）
 - **Drive への書き込み**: 必ず `tools/storage.py` の `append_to_json_list` / `update_json` を使う。読み込みに失敗したら書き込まない（空データで上書きして記録を失うのを防ぐ）
-- **エラーハンドリング**: ユーザー応答を止めないことを最優先。Drive 保存失敗などは `logger.exception` で記録して握りつぶす
+- **エラーハンドリング**: ユーザー応答を止めないことを最優先。Drive 保存失敗などは `logger.exception` で記録して握りつぶす。ERROR 以上のログは `tools/alert.py` が管理者の LINE に自動で通知する（同じ種類は1時間に1回）。利用者に影響がない失敗は `logger.warning` にする
 - **型ヒント**: 厳密な型付けはしていないが、関数の引数・戻り値には docstring で説明する
 
 ## Claude Code スキル（.claude/skills/）

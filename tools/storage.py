@@ -96,7 +96,7 @@ def _extend(data: dict | list, new_items: list[dict]) -> dict | list:
         return data + new_items
     if not data:
         return new_items
-    for key in ("predictions", "actuals", "fog_knowledge"):
+    for key in ("predictions", "actuals", "fog_knowledge", "knowledge"):
         if isinstance(data.get(key), list):
             return {**data, key: data[key] + new_items}
     raise ValueError(f"想定外の形式のため追記を中止しました keys={list(data)}")
