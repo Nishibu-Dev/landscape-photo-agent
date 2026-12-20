@@ -9,6 +9,8 @@ steps:
       - '--region=asia-northeast1'
       - '--no-cpu-throttling'
       - '--min-instances=0'
+      # Drive の記録の上書き防止と会話の文脈は1台の中でしか効かないため、2台以上に増やさない
+      - '--max-instances=1'
 options:
   logging: CLOUD_LOGGING_ONLY
 timeout: '1200s'

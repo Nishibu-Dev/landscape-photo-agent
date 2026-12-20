@@ -204,11 +204,13 @@ gcloud run deploy landscape-photo-agent \
   --source . \
   --region asia-northeast1 \
   --no-cpu-throttling \
-  --min-instances 0
+  --min-instances 0 \
+  --max-instances 1
 ```
 
 `--no-cpu-throttling`: バックグラウンドタスク（ADK エージェント処理）が CPU 割り当て外で止まる問題の対策。
 `--min-instances 0`: コスト優先設定（2026-08-02変更）。`--min-instances 1`（常時1台起動）は月あたりCloud Run実費が約7,000円まで膨らんだため0に変更。トレードオフとしてアイドル後の初回リクエストにコールドスタート遅延（数秒程度）が発生する。`--no-cpu-throttling`は維持しているため、起動後のバックグラウンド処理の信頼性は変わらない。
+`--max-instances 1`: Drive への同時書き込みを防ぐロックと会話のセッションが、1台の中でしか効かないための設定。1台で80件まで同時に受け付けられる。増やす場合は、先に記録の保存先をデータベースなどに変えること。
 
 ## コーディング規約
 

@@ -24,10 +24,12 @@ description: Cloud Run にデプロイする。「デプロイ」「deploy」「
      --source . \
      --region asia-northeast1 \
      --no-cpu-throttling \
-     --min-instances 0
+     --min-instances 0 \
+     --max-instances 1
    ```
    - `--no-cpu-throttling`: バックグラウンドタスク（ADKエージェント処理）のCPU割り当て維持
    - `--min-instances 0`: コスト優先。アイドル時はスケールtoゼロし、初回リクエストにコールドスタート遅延（数秒程度）が発生する
+   - `--max-instances 1`: Drive の記録の上書きと会話の途切れを防ぐため、2台以上に増やさない
 
 4. ヘルスチェックを実行する
    ```
