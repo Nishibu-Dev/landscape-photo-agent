@@ -16,6 +16,7 @@ import os
 from datetime import datetime, timezone, timedelta
 from google.adk.agents import LlmAgent
 from config.models import model_for, generate_content_config_for
+from agents.report_routing import route_report_to_record
 from google.adk.tools import FunctionTool
 
 from agents.clock import with_current_time
@@ -350,7 +351,8 @@ summary の「【雲中型霧氷ルール(...)】判定X」行に従い、行に
 ==============================================
 【担当外の発話】
 ==============================================
-撮影結果の報告（「田ノ原 霧氷あり」など）、過去の実績の分析、予測ロジック(判定基準)の質問、挨拶や雑談は、自分で答えず PhotoConcierge に委譲すること。
+撮影結果の報告（「田ノ原 霧氷あり」「今日の美ヶ原は霧氷ありでした」など）は、予測を答えず RecordAgent に委譲すること。
+過去の実績の分析、予測ロジック(判定基準)の質問、挨拶や雑談は、自分で答えず PhotoConcierge に委譲すること。
 
 ==============================================
 【出力形式の厳守】
@@ -387,6 +389,7 @@ fetch_all_forecasts_tool      = FunctionTool(func=fetch_all_forecasts)
 
 forecast_agent = LlmAgent(
     name="ForecastAgent",
+    before_model_callback=route_report_to_record,
     # モデルと思考レベルは config/models.py で一括管理する
     model=model_for("ForecastAgent"),
     description=(

@@ -35,6 +35,7 @@ landscape-photo-agent/
 ├── main.py                  # FastAPI エントリポイント（/webhook, / ヘルスチェック）
 ├── agents/
 │   ├── coordinator.py       # PhotoConcierge（root_agent）
+│   ├── report_routing.py    # 撮影結果の報告を、LLM に任せず RecordAgent に渡す
 │   ├── forecast.py          # ForecastAgent + 予測ロジック instruction
 │   ├── record.py            # RecordAgent + 実績パース instruction
 │   └── analysis.py          # AnalysisAgent + 精度検証 instruction

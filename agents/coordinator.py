@@ -9,6 +9,7 @@ from agents.record import record_agent
 from agents.analysis import analysis_agent
 from tools.explain import explain_spot_logic
 from agents.clock import with_current_time
+from agents.report_routing import route_report_to_record
 
 COORDINATOR_INSTRUCTION = """
 あなたは風景写真家向けの撮影コンシェルジュです。
@@ -34,8 +35,11 @@ ForecastAgent に委譲せず、explain_spot_logic ツールを呼んで自分�
 
 ★複数に当てはまる場合の優先順: 結果報告(RecordAgent) → 分析(AnalysisAgent) → 予測(ForecastAgent)
   地点名はどの依頼にも含まれるため、地点名があるだけで予測と決めないこと。
-  例: 「田ノ原 霧氷あり」→ 結果報告 / 「田ノ原の霧氷を分析して」→ 分析
+  例: 「田ノ原 霧氷あり」「今日の美ヶ原は霧氷ありでした」→ 結果報告 / 「田ノ原の霧氷を分析して」→ 分析
       「田ノ原」「田ノ原、霧氷出そう？」→ 予測
+
+★予測の確率や見解を自分で書いてはいけない。直前の会話に予測があっても、それを使い回さず、
+  予測は必ず ForecastAgent に、結果報告は必ず RecordAgent に委譲すること。
 
 ■ ForecastAgent に委譲するケース
 結果報告にも分析にも当てはまらず、以下のいずれかに該当する場合:
@@ -106,6 +110,7 @@ photo_concierge = LlmAgent(
     instruction=with_current_time(COORDINATOR_INSTRUCTION),
     sub_agents=[forecast_agent, record_agent, analysis_agent],
     tools=[FunctionTool(func=explain_spot_logic)],
+    before_model_callback=route_report_to_record,
     # 振り分けに深い思考は不要なので、応答の速さを優先して low にしている。
     # 判定精度が落ちる場合は config/models.py で medium に上げる。
     planner=BuiltInPlanner(
